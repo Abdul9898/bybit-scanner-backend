@@ -18,6 +18,7 @@ const PREM_X = 0.5;         // futures vs spot index % gap
 const UPSTASH_URL   = process.env.UPSTASH_REDIS_REST_URL;
 const UPSTASH_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN;
 const PORT = process.env.PORT || 3000;
+const SELF_URL = process.env.RENDER_EXTERNAL_URL || '';  // set automatically by Render
 const MAX_HISTORY = 500;    // max signal events stored in Redis
 
 // ---- State ----
@@ -256,6 +257,21 @@ const server = http.createServer(async (req, res) => {
 server.listen(PORT, () => {
   console.log(`[${iso()}] 🚀 Bybit Scanner backend started on port ${PORT}`);
   if (!UPSTASH_URL) console.warn(`[${iso()}] ⚠️  No UPSTASH_REDIS_REST_URL set — history will not be saved`);
+
+  // Start scanning
   tick();
   setInterval(tick, POLL_MS);
+
+  // Self-ping every 10 minutes to prevent Render's free tier from sleeping
+  if (SELF_URL) {
+    setInterval(async () => {
+      try {
+        await fetch(`${SELF_URL}/health`);
+        console.log(`[${iso()}] 💓 Self-ping OK`);
+      } catch (e) {
+        console.warn(`[${iso()}] Self-ping failed: ${e.message}`);
+      }
+    }, 10 * 60 * 1000); // every 10 minutes
+    console.log(`[${iso()}] 💓 Self-ping enabled → ${SELF_URL}/health`);
+  }
 });
