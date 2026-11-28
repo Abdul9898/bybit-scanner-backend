@@ -6,7 +6,7 @@
 
 const UPSTASH_URL   = process.env.UPSTASH_REDIS_REST_URL;
 const UPSTASH_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN;
-const BYBIT_API     = 'https://api.bybit.com/v5/market/tickers?category=linear';
+const BYBIT_API = 'https://bybit-proxy.worker.beacon.host';  // proxies api.bybit.com via Cloudflare (bypasses US geo-block)
 
 // ---- Analysis settings (same as your HTML scanner) ----
 const KEEP        = 40;      // snapshots kept in Redis
@@ -57,16 +57,13 @@ async function main() {
   const hist = (rawSnaps || []).map(s => JSON.parse(s)).reverse(); // oldest first
   console.log(`[${iso()}] 📦 Loaded ${hist.length} previous snapshots from Redis`);
 
-  // 2. Fetch current Bybit data (browser User-Agent required — Bybit blocks plain server requests)
+  // 2. Fetch current Bybit data via proxy (direct Bybit blocks US IPs / GitHub Actions IPs)
   const res = await fetch(BYBIT_API, {
-    headers: {
-      'User-Agent': 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
-      'Accept': 'application/json'
-    }
+    headers: { 'Accept': 'application/json' }
   });
   if (!res.ok) {
     const text = await res.text();
-    throw new Error(`Bybit API returned ${res.status}: ${text.slice(0, 200)}`);
+    throw new Error(`Proxy returned ${res.status}: ${text.slice(0, 200)}`);
   }
   const json = await res.json();
   const now = Date.now(), map = {};
