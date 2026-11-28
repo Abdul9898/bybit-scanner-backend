@@ -57,8 +57,17 @@ async function main() {
   const hist = (rawSnaps || []).map(s => JSON.parse(s)).reverse(); // oldest first
   console.log(`[${iso()}] 📦 Loaded ${hist.length} previous snapshots from Redis`);
 
-  // 2. Fetch current Bybit data
-  const res = await fetch(BYBIT_API);
+  // 2. Fetch current Bybit data (browser User-Agent required — Bybit blocks plain server requests)
+  const res = await fetch(BYBIT_API, {
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
+      'Accept': 'application/json'
+    }
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(`Bybit API returned ${res.status}: ${text.slice(0, 200)}`);
+  }
   const json = await res.json();
   const now = Date.now(), map = {};
   for (const x of json.result.list) {
