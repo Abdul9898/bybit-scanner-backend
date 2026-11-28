@@ -1,0 +1,15 @@
+{
+  "name": "bybit-scanner-backend",
+  "version": "1.0.0",
+  "description": "Bybit crypto scanner - 24/7 backend with signal history logging",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "node-fetch": "^3.3.2"
+  }
+}
