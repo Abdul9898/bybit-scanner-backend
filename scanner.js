@@ -6,9 +6,15 @@
 
 const UPSTASH_URL   = process.env.UPSTASH_REDIS_REST_URL;
 const UPSTASH_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN;
-const BYBIT_API = 'https://bybit-proxy.worker.beacon.host';  // proxies api.bybit.com via Cloudflare (bypasses US geo-block)
 
-// ---- Analysis settings (same as your HTML scanner) ----
+// Fallback endpoints if one is geoblocked
+const ENDPOINTS = [
+  'https://bybit-proxy.worker.beacon.host',
+  'https://api.bytick.com/v5/market/tickers?category=linear',
+  'https://api.bybit.com/v5/market/tickers?category=linear'
+];
+
+// ---- Analysis settings ----
 const KEEP        = 40;      // snapshots kept in Redis
 const WINDOW_MIN  = 5;       // compare with ~5 min ago
 const MIN_TURNOVER= 1e6;     // ignore coins under $1M 24h volume
@@ -44,6 +50,27 @@ async function redisPipeline(commands) {
   return r.json();
 }
 
+async function fetchBybitData() {
+  let lastErr = null;
+  for (const url of ENDPOINTS) {
+    try {
+      const res = await fetch(url, {
+        headers: { 'Accept': 'application/json', 'User-Agent': 'Mozilla/5.0' }
+      });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const data = await res.json();
+      if (data?.result?.list && data.result.list.length > 0) {
+        return data;
+      }
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  throw new Error(`All endpoints failed. Last error: ${lastErr?.message}`);
+}
+
 async function main() {
   if (!UPSTASH_URL || !UPSTASH_TOKEN) {
     console.error('❌ Missing UPSTASH_REDIS_REST_URL or UPSTASH_REDIS_REST_TOKEN');
@@ -52,20 +79,13 @@ async function main() {
 
   console.log(`[${iso()}] 🚀 Starting Bybit scan...`);
 
-  // 1. Load previous snapshots from Redis (newest → oldest, so reverse)
+  // 1. Load previous snapshots from Redis
   const rawSnaps = await redisCmd('lrange', 'bybit:snapshots', '0', String(KEEP - 1));
-  const hist = (rawSnaps || []).map(s => JSON.parse(s)).reverse(); // oldest first
+  const hist = (rawSnaps || []).map(s => JSON.parse(s)).reverse();
   console.log(`[${iso()}] 📦 Loaded ${hist.length} previous snapshots from Redis`);
 
-  // 2. Fetch current Bybit data via proxy (direct Bybit blocks US IPs / GitHub Actions IPs)
-  const res = await fetch(BYBIT_API, {
-    headers: { 'Accept': 'application/json' }
-  });
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`Proxy returned ${res.status}: ${text.slice(0, 200)}`);
-  }
-  const json = await res.json();
+  // 2. Fetch current Bybit data with fallbacks
+  const json = await fetchBybitData();
   const now = Date.now(), map = {};
   for (const x of json.result.list) {
     if (!x.symbol.endsWith('USDT')) continue;
@@ -85,7 +105,7 @@ async function main() {
   hist.push(cur);
   if (hist.length > KEEP) hist.shift();
 
-  // 4. Find base snapshot (~5 min ago)
+  // 4. Find base snapshot
   let base = null;
   for (const s of hist) {
     if (now - s.t >= WINDOW_MIN * 60000) base = s;
@@ -126,7 +146,7 @@ async function main() {
     rows[sym] = row;
   }
 
-  // 6. Load previously active signals (to detect new / cleared)
+  // 6. Load previously active signals
   const prevActiveRaw = await redisCmd('get', 'bybit:active_signals');
   const prevActive = prevActiveRaw ? JSON.parse(prevActiveRaw) : {};
 
@@ -142,7 +162,6 @@ async function main() {
         firstSeen: prevActive[sym]?.firstSeen || now
       };
       if (!prevActive[sym]) {
-        // Brand-new signal
         events.push({
           time:      new Date(now).toISOString(),
           type:      'appeared',
@@ -159,7 +178,6 @@ async function main() {
 
   for (const sym of Object.keys(prevActive)) {
     if (!newActive[sym]) {
-      // Signal cleared
       const dur = Math.round((now - prevActive[sym].firstSeen) / 60000);
       events.push({
         time:        new Date(now).toISOString(),
@@ -174,7 +192,7 @@ async function main() {
     }
   }
 
-  // 8. Save everything back to Redis in one pipeline
+  // 8. Save everything back to Redis
   const pipeline = [
     ['lpush', 'bybit:snapshots', JSON.stringify(cur)],
     ['ltrim', 'bybit:snapshots', '0', String(KEEP - 1)],
