@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: bybit-scanner-backend
+    runtime: node
+    plan: free
+    region: frankfurt
+    buildCommand: npm install
+    startCommand: node index.js
+    envVars:
+      - key: UPSTASH_REDIS_REST_URL
+        value: https://engaged-buffalo-136176.upstash.io
+      - key: UPSTASH_REDIS_REST_TOKEN
+        value: gQAAAAAAAhPwAAIgcDE5YTZkMjExMDBlMWI0Yjc5YjQ1NjA4YTlhYzY5NjY4NQ
