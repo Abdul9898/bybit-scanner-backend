@@ -20,6 +20,8 @@ const PORT = process.env.PORT || 3000;
 const SELF_URL = process.env.RENDER_EXTERNAL_URL || '';
 const MAX_HISTORY = 500;
 
+// Track Uptime & Stats
+const startTime = Date.now();
 let hist = [];
 let prevSignals = {};
 let scanCount = 0;
@@ -198,6 +200,10 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://localhost:${PORT}`);
 
   if (url.pathname === '/health') {
+    const uptimeSec = Math.floor((Date.now() - startTime) / 1000);
+    const uptimeHours = (uptimeSec / 3600).toFixed(2);
+    const mem = process.memoryUsage();
+
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
       status: 'ok',
@@ -205,7 +211,11 @@ const server = http.createServer(async (req, res) => {
       lastScanTime,
       activeSignals: Object.keys(prevSignals).length,
       activeSymbols: Object.keys(prevSignals).map(s => s.replace('USDT', '')),
-      snapshots: hist.length
+      snapshots: hist.length,
+      uptimeSec,
+      uptimeHours,
+      memoryMb: (mem.rss / 1024 / 1024).toFixed(1),
+      freeHoursQuota: 750
     }));
     return;
   }
@@ -259,7 +269,7 @@ const server = http.createServer(async (req, res) => {
       border: 1px solid #283042;
       border-radius: 12px;
       padding: 16px 20px;
-      margin-bottom: 20px;
+      margin-bottom: 16px;
     }
     h1 { font-size: 1.3rem; color: #58a6ff; display: flex; align-items: center; gap: 8px; }
     .status-badge {
@@ -288,6 +298,37 @@ const server = http.createServer(async (req, res) => {
     }
     .btn:hover { background: #2ea043; }
     .meta { font-size: 0.8rem; color: #8b949e; }
+    
+    /* Usage Cards */
+    .usage-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      gap: 12px;
+      margin-bottom: 20px;
+    }
+    .usage-card {
+      background: #151b26;
+      border: 1px solid #283042;
+      border-radius: 10px;
+      padding: 14px 16px;
+    }
+    .card-label { font-size: 0.75rem; color: #8b949e; text-transform: uppercase; font-weight: 600; margin-bottom: 4px; }
+    .card-val { font-size: 1.3rem; font-weight: 700; color: #f0f6fc; }
+    .progress-bar-bg {
+      background: #212836;
+      border-radius: 6px;
+      height: 6px;
+      width: 100%;
+      margin-top: 8px;
+      overflow: hidden;
+    }
+    .progress-bar-fill {
+      background: #3fb950;
+      height: 100%;
+      width: 0%;
+      transition: width 0.4s ease;
+    }
+
     .section-title { font-size: 1.05rem; margin: 20px 0 10px; color: #f0f6fc; display: flex; align-items: center; justify-content: space-between; }
     .table-container {
       background: #151b26;
@@ -329,8 +370,38 @@ const server = http.createServer(async (req, res) => {
       <div class="meta" id="status-info">Loading scanner metrics...</div>
     </div>
     <div style="display:flex; align-items:center; gap:12px;">
-      <div class="status-badge"><span class="pulse"></span> 24/7 Active</div>
+      <div class="status-badge"><span class="pulse"></span> Active</div>
       <button class="btn" onclick="fetchData()">Refresh</button>
+    </div>
+  </div>
+
+  <!-- Resource & Usage Tracker -->
+  <div class="usage-grid">
+    <div class="usage-card">
+      <div class="card-label">Server Uptime</div>
+      <div class="card-val" id="uptime-val">0h 0m</div>
+      <div class="meta" id="uptime-sub">Running continuously</div>
+    </div>
+
+    <div class="usage-card">
+      <div class="card-label">Free Hours Usage (Render)</div>
+      <div class="card-val" id="hours-val">0 / 750 hrs</div>
+      <div class="progress-bar-bg">
+        <div class="progress-bar-fill" id="hours-bar"></div>
+      </div>
+      <div class="meta" id="hours-pct" style="margin-top:4px;">0% used this month</div>
+    </div>
+
+    <div class="usage-card">
+      <div class="card-label">Memory Usage</div>
+      <div class="card-val" id="mem-val">0 MB</div>
+      <div class="meta">Limit: 512 MB Free</div>
+    </div>
+
+    <div class="usage-card">
+      <div class="card-label">Total Market Scans</div>
+      <div class="card-val" id="scans-val">0</div>
+      <div class="meta">Every 30 seconds</div>
     </div>
   </div>
 
@@ -387,8 +458,26 @@ const server = http.createServer(async (req, res) => {
         const health = await hRes.json();
         const signals = await sRes.json();
 
+        // Uptime calculations
+        const sec = health.uptimeSec || 0;
+        const d = Math.floor(sec / 86400);
+        const h = Math.floor((sec % 86400) / 3600);
+        const m = Math.floor((sec % 3600) / 60);
+        document.getElementById('uptime-val').textContent = (d > 0 ? d + 'd ' : '') + h + 'h ' + m + 'm';
+
+        // Free hours usage
+        const hoursUsed = parseFloat(health.uptimeHours || 0);
+        const pct = Math.min(100, ((hoursUsed / 750) * 100)).toFixed(1);
+        document.getElementById('hours-val').textContent = hoursUsed.toFixed(1) + ' / 750 hrs';
+        document.getElementById('hours-bar').style.width = pct + '%';
+        document.getElementById('hours-pct').textContent = pct + '% of free monthly quota';
+
+        // Memory & Scans
+        document.getElementById('mem-val').textContent = (health.memoryMb || 0) + ' MB';
+        document.getElementById('scans-val').textContent = health.scanCount.toLocaleString();
+
         document.getElementById('status-info').textContent = 
-          'Total Scans: ' + health.scanCount + ' · Last Scan: ' + new Date(health.lastScanTime).toLocaleTimeString() + ' · Memory Snapshots: ' + health.snapshots + '/40';
+          'Last Scan: ' + new Date(health.lastScanTime).toLocaleTimeString() + ' · Memory Snapshots: ' + health.snapshots + '/40';
 
         document.getElementById('active-count').textContent = health.activeSymbols.length;
 
