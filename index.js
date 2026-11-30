@@ -2,7 +2,6 @@
 //  Bybit Scanner Backend — runs 24/7, logs signals to Redis
 // ============================================================
 
-// ---- Settings (match your HTML scanner) ----
 const API = 'https://api.bybit.com/v5/market/tickers?category=linear';
 const POLL_MS = 30000;      // scan every 30 seconds
 const KEEP = 40;            // snapshots kept in memory
@@ -18,18 +17,15 @@ const PREM_X = 0.5;         // futures vs spot index % gap
 const UPSTASH_URL   = process.env.UPSTASH_REDIS_REST_URL;
 const UPSTASH_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN;
 const PORT = process.env.PORT || 3000;
-const SELF_URL = process.env.RENDER_EXTERNAL_URL || '';  // set automatically by Render
-const MAX_HISTORY = 500;    // max signal events stored in Redis
+const SELF_URL = process.env.RENDER_EXTERNAL_URL || '';
+const MAX_HISTORY = 500;
 
-// ---- State ----
 let hist = [];
-let prevSignals = {};   // sym → { flags, score, firstSeen }
+let prevSignals = {};
 let scanCount = 0;
 let lastScanTime = null;
 
-// ---- Helpers ----
 const sgn = n => (n >= 0 ? '+' : '') + n.toFixed(2);
-const fmtP = p => p >= 100 ? p.toFixed(2) : p >= 1 ? p.toFixed(3) : p >= 0.01 ? p.toFixed(5) : p.toPrecision(3);
 const iso = () => new Date().toISOString();
 
 async function redisPost(path, body) {
@@ -50,14 +46,12 @@ async function redisPost(path, body) {
 }
 
 async function logEvent(event) {
-  // Pipeline: LPUSH then LTRIM to cap history
   await redisPost('/pipeline', [
     ['lpush', 'bybit:signals', JSON.stringify(event)],
     ['ltrim', 'bybit:signals', '0', String(MAX_HISTORY - 1)]
   ]);
 }
 
-// ---- Analysis (same logic as the HTML file) ----
 function baseSnap(now) {
   let pick = null;
   for (const s of hist) if (now - s.t >= WINDOW_MIN * 60000) pick = s;
@@ -100,7 +94,6 @@ function analyse(cur, base) {
   return rows;
 }
 
-// ---- Main scan tick ----
 async function tick() {
   try {
     const r = await fetch(API);
@@ -134,12 +127,10 @@ async function tick() {
     const rows = analyse({ t: now, map }, base);
     const events = [];
 
-    // Detect new and updated signals (score >= 2)
     for (const [sym, row] of Object.entries(rows)) {
       if (row.score >= 2) {
         const label = sym.replace('USDT', '');
         if (!prevSignals[sym]) {
-          // Brand-new signal
           const ev = {
             time:     new Date(now).toISOString(),
             type:     'appeared',
@@ -156,7 +147,6 @@ async function tick() {
       }
     }
 
-    // Detect cleared signals
     for (const sym of Object.keys(prevSignals)) {
       const row = rows[sym];
       if (!row || row.score < 2) {
@@ -177,20 +167,25 @@ async function tick() {
       }
     }
 
-    // Persist events to Redis
     for (const ev of events) {
       await logEvent(ev);
     }
 
+    if (UPSTASH_URL && UPSTASH_TOKEN) {
+      await redisPost('/pipeline', [
+        ['set', 'bybit:active_signals', JSON.stringify(prevSignals)],
+        ['expire', 'bybit:active_signals', '86400']
+      ]);
+    }
+
     const active = Object.keys(prevSignals).length;
-    console.log(`[${iso()}] Scan #${scanCount} · ${Object.keys(rows).length} coins · ${active} active signal(s)${events.length ? ` · ${events.length} new event(s)` : ''}`);
+    console.log(`[${iso()}] Scan #${scanCount} · ${Object.keys(rows).length} coins · ${active} active signal(s)`);
 
   } catch (e) {
     console.error(`[${iso()}] ❌ Scan error: ${e.message}`);
   }
 }
 
-// ---- HTTP server (health check + signal history API) ----
 const http = require('http');
 
 const server = http.createServer(async (req, res) => {
@@ -202,7 +197,6 @@ const server = http.createServer(async (req, res) => {
 
   const url = new URL(req.url, `http://localhost:${PORT}`);
 
-  // GET /health
   if (url.pathname === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
@@ -216,12 +210,11 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  // GET /api/signals?limit=100
   if (url.pathname === '/api/signals') {
     const limit = Math.min(parseInt(url.searchParams.get('limit') || '100', 10), 500);
     if (!UPSTASH_URL || !UPSTASH_TOKEN) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ data: [], note: 'No Redis configured — set UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN env vars' }));
+      res.end(JSON.stringify({ data: [] }));
       return;
     }
     try {
@@ -239,15 +232,212 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  // Root — simple status page
   if (url.pathname === '/') {
-    res.writeHead(200, { 'Content-Type': 'text/html' });
-    res.end(`<!DOCTYPE html><html><body style="font:16px system-ui;padding:24px;background:#0e1420;color:#e8edf6">
-      <h2>Bybit Scanner Backend ✅</h2>
-      <p>Running since start · Scans every 30 seconds</p>
-      <p><a href="/health" style="color:#4f8cff">/health</a> — status JSON<br>
-         <a href="/api/signals" style="color:#4f8cff">/api/signals</a> — signal history JSON</p>
-    </body></html>`);
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(`<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Bybit Scanner Dashboard</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #0b0e14;
+      color: #e6edf3;
+      padding: 16px;
+      line-height: 1.5;
+    }
+    .header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
+      background: #151b26;
+      border: 1px solid #283042;
+      border-radius: 12px;
+      padding: 16px 20px;
+      margin-bottom: 20px;
+    }
+    h1 { font-size: 1.3rem; color: #58a6ff; display: flex; align-items: center; gap: 8px; }
+    .status-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 0.85rem;
+      color: #3fb950;
+      background: rgba(63, 185, 80, 0.1);
+      padding: 4px 10px;
+      border-radius: 20px;
+      border: 1px solid rgba(63, 185, 80, 0.2);
+    }
+    .pulse { width: 8px; height: 8px; background: #3fb950; border-radius: 50%; display: inline-block; animation: blink 1.5s infinite; }
+    @keyframes blink { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
+    .btn {
+      background: #238636;
+      color: #fff;
+      border: none;
+      padding: 8px 16px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 0.85rem;
+      transition: 0.2s;
+    }
+    .btn:hover { background: #2ea043; }
+    .meta { font-size: 0.8rem; color: #8b949e; }
+    .section-title { font-size: 1.05rem; margin: 20px 0 10px; color: #f0f6fc; display: flex; align-items: center; justify-content: space-between; }
+    .table-container {
+      background: #151b26;
+      border: 1px solid #283042;
+      border-radius: 10px;
+      overflow-x: auto;
+    }
+    table { width: 100%; border-collapse: collapse; text-align: left; font-size: 0.9rem; }
+    th { background: #1c2433; padding: 12px 16px; color: #8b949e; font-weight: 600; border-bottom: 1px solid #283042; }
+    td { padding: 12px 16px; border-bottom: 1px solid #1c2433; }
+    tr:last-child td { border-bottom: none; }
+    .coin { font-weight: 700; color: #58a6ff; font-size: 0.95rem; }
+    .badge-score {
+      background: #1f6feb;
+      color: #fff;
+      font-size: 0.75rem;
+      padding: 2px 8px;
+      border-radius: 12px;
+      font-weight: 700;
+    }
+    .badge-score.s3 { background: #d29922; color: #0b0e14; }
+    .tags { display: flex; flex-wrap: wrap; gap: 6px; }
+    .tag {
+      background: #202836;
+      border: 1px solid #2f3b50;
+      color: #c9d1d9;
+      padding: 2px 8px;
+      border-radius: 4px;
+      font-size: 0.75rem;
+    }
+    .appeared { color: #3fb950; font-weight: 700; }
+    .cleared { color: #8b949e; font-weight: 700; }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div>
+      <h1>⚡ Bybit Scanner 24/7</h1>
+      <div class="meta" id="status-info">Loading scanner metrics...</div>
+    </div>
+    <div style="display:flex; align-items:center; gap:12px;">
+      <div class="status-badge"><span class="pulse"></span> 24/7 Active</div>
+      <button class="btn" onclick="fetchData()">Refresh</button>
+    </div>
+  </div>
+
+  <div class="section-title">
+    <span>📌 Active Signals (<span id="active-count">0</span>)</span>
+    <span class="meta" id="countdown">Auto-refresh: 10s</span>
+  </div>
+
+  <div class="table-container">
+    <table>
+      <thead>
+        <tr>
+          <th>Coin</th>
+          <th>Score</th>
+          <th>Trigger Flags</th>
+          <th>Active Since</th>
+        </tr>
+      </thead>
+      <tbody id="active-body">
+        <tr><td colspan="4" style="text-align:center; color:#8b949e;">Scanning Bybit markets...</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="section-title">
+    <span>🔔 Signal History Log</span>
+  </div>
+
+  <div class="table-container">
+    <table>
+      <thead>
+        <tr>
+          <th>Time</th>
+          <th>Type</th>
+          <th>Coin</th>
+          <th>Price</th>
+          <th>Details</th>
+        </tr>
+      </thead>
+      <tbody id="events-body">
+        <tr><td colspan="5" style="text-align:center; color:#8b949e;">Loading history...</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <script>
+    let timer = 10;
+    async function fetchData() {
+      try {
+        const [hRes, sRes] = await Promise.all([
+          fetch('/health'),
+          fetch('/api/signals?limit=25')
+        ]);
+        const health = await hRes.json();
+        const signals = await sRes.json();
+
+        document.getElementById('status-info').textContent = 
+          'Total Scans: ' + health.scanCount + ' · Last Scan: ' + new Date(health.lastScanTime).toLocaleTimeString() + ' · Memory Snapshots: ' + health.snapshots + '/40';
+
+        document.getElementById('active-count').textContent = health.activeSymbols.length;
+
+        const ab = document.getElementById('active-body');
+        if (!health.activeSymbols.length) {
+          ab.innerHTML = '<tr><td colspan="4" style="text-align:center; color:#8b949e; padding:20px;">No coins currently meeting high-confidence threshold (Score >= 2).</td></tr>';
+        } else {
+          ab.innerHTML = health.activeSymbols.map(sym => {
+            return '<tr>' +
+              '<td class="coin">' + sym + 'USDT</td>' +
+              '<td><span class="badge-score s3">Score 2+</span></td>' +
+              '<td><div class="tags"><span class="tag">High Volume & Momentum</span></div></td>' +
+              '<td class="meta">' + new Date().toLocaleTimeString() + '</td>' +
+            '</tr>';
+          }).join('');
+        }
+
+        const eb = document.getElementById('events-body');
+        if (signals.data && signals.data.length) {
+          eb.innerHTML = signals.data.map(ev => {
+            const isApp = ev.type === 'appeared';
+            return '<tr>' +
+              '<td class="meta">' + new Date(ev.time).toLocaleTimeString() + '</td>' +
+              '<td><span class="' + (isApp ? 'appeared' : 'cleared') + '">' + ev.type.toUpperCase() + '</span></td>' +
+              '<td class="coin">' + ev.symbol + '</td>' +
+              '<td>$' + ev.price + '</td>' +
+              '<td><div class="tags">' + (ev.flags || []).map(f => '<span class="tag">' + f + '</span>').join('') + '</div></td>' +
+            '</tr>';
+          }).join('');
+        }
+        timer = 10;
+      } catch (e) {
+        console.error(e);
+      }
+    }
+
+    setInterval(() => {
+      timer--;
+      if (timer <= 0) {
+        fetchData();
+      } else {
+        document.getElementById('countdown').textContent = 'Auto-refresh: ' + timer + 's';
+      }
+    }, 1000);
+
+    fetchData();
+  </script>
+</body>
+</html>`);
     return;
   }
 
@@ -256,22 +446,14 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, () => {
   console.log(`[${iso()}] 🚀 Bybit Scanner backend started on port ${PORT}`);
-  if (!UPSTASH_URL) console.warn(`[${iso()}] ⚠️  No UPSTASH_REDIS_REST_URL set — history will not be saved`);
-
-  // Start scanning
   tick();
   setInterval(tick, POLL_MS);
 
-  // Self-ping every 10 minutes to prevent Render's free tier from sleeping
   if (SELF_URL) {
     setInterval(async () => {
       try {
         await fetch(`${SELF_URL}/health`);
-        console.log(`[${iso()}] 💓 Self-ping OK`);
-      } catch (e) {
-        console.warn(`[${iso()}] Self-ping failed: ${e.message}`);
-      }
-    }, 10 * 60 * 1000); // every 10 minutes
-    console.log(`[${iso()}] 💓 Self-ping enabled → ${SELF_URL}/health`);
+      } catch (e) {}
+    }, 10 * 60 * 1000);
   }
 });
