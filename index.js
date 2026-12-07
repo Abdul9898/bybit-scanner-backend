@@ -23,6 +23,9 @@ if (process.env.SCANNER_MODE === 'hollow') {
   const SELF_URL      = process.env.RENDER_EXTERNAL_URL || '';
   const REDIS_KEY     = 'ignition:rows';
   const REDIS_LIMIT   = 10000;
+  const TG_ENABLED    = process.env.TELEGRAM_ENABLED === 'true';
+  const TG_TOKEN      = process.env.TELEGRAM_BOT_TOKEN || '';
+  const TG_CHAT_ID    = process.env.TELEGRAM_CHAT_ID || '';
 
   const DEFAULT_PROFILES = [
     { name: 'A', minChg: 3, minRv: 3, minT: 1e6, dir: 'both' },
@@ -57,6 +60,20 @@ if (process.env.SCANNER_MODE === 'hollow') {
 
   const iso = () => new Date().toISOString();
   const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+  async function sendTelegramAlert(row) {
+    if (!TG_ENABLED || !TG_TOKEN || !TG_CHAT_ID) return;
+    const text = `🔔 [${row.profile}] ${row.sym} ${row.side}\nEntry: ${row.entry}\nMove: ${row.chg0 >= 0 ? '+' : ''}${row.chg0.toFixed(2)}% | Vol: ${row.rv0.toFixed(1)}x`;
+    try {
+      await fetch(`https://api.telegram.org/bot${TG_TOKEN}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ chat_id: TG_CHAT_ID, text })
+      });
+    } catch (e) {
+      console.error(`[${iso()}] [Telegram] ${e.message}`);
+    }
+  }
 
   function trackRedisCmds(n) {
     const today = Math.floor(Date.now() / DAY);
@@ -340,10 +357,12 @@ if (process.env.SCANNER_MODE === 'hollow') {
           day:    Math.floor(now / DAY) * DAY + DAY
         },
         cp: { m1: null, m5: null, candle: null, m15: null, h1: null, h4: null, day: null },
+        touches: { p1: null, p2: null, p3: null, p5: null, m1: null, m2: null, m3: null },
         done: false
       };
       logMap.set(key, row);
       dirtyRows.add(key);
+      sendTelegramAlert(row);
       console.log(`[${iso()}] 🔔 [${p.name}] IGNITING ${x.sym} ${row.side} @ ${entry} (chg ${x.chg.toFixed(2)}%, rv ${x.rv.toFixed(1)}x)`);
     });
   }
@@ -363,6 +382,14 @@ if (process.env.SCANNER_MODE === 'hollow') {
         e.last = px;
         if (r > e.mfe) { e.mfe = r; e.mfeAt = now; mfeMaeChanged = true; }
         if (r < e.mae) { e.mae = r; e.maeAt = now; mfeMaeChanged = true; }
+        if (!e.touches) e.touches = { p1: null, p2: null, p3: null, p5: null, m1: null, m2: null, m3: null };
+        const lvl = [['p1',1],['p2',2],['p3',3],['p5',5],['m1',-1],['m2',-2],['m3',-3]];
+        for (const [lk, lv] of lvl) {
+          if (e.touches[lk] === null && (lv > 0 ? r >= lv : r <= lv)) {
+            e.touches[lk] = now;
+            cpChanged = true;
+          }
+        }
 
         for (const k in e.tg) {
           if (e.cp[k] === null && now >= e.tg[k]) {
@@ -424,9 +451,47 @@ if (process.env.SCANNER_MODE === 'hollow') {
     ['day', 'Day close']
   ];
 
-  function computeStats(profileName, cost) {
+  const TP_SL_PAIRS = [
+    ['p1','m1','+1% / -1%'],
+    ['p2','m1','+2% / -1%'],
+    ['p2','m2','+2% / -2%'],
+    ['p3','m1','+3% / -1%'],
+    ['p3','m2','+3% / -2%'],
+    ['p5','m2','+5% / -2%'],
+    ['p5','m3','+5% / -3%']
+  ];
+
+  function evalPair(rows, tpKey, slKey) {
+    const now = Date.now();
+    const FOUR_H = 4 * 3600e3;
+    let tpFirst = 0, slFirst = 0, neither = 0;
+    const neitherH4 = [];
+    for (const r of rows) {
+      const t = r.touches || {};
+      const tpT = t[tpKey] && t[tpKey] <= r.t0 + FOUR_H ? t[tpKey] : null;
+      const slT = t[slKey] && t[slKey] <= r.t0 + FOUR_H ? t[slKey] : null;
+      if (tpT && (!slT || tpT <= slT)) tpFirst++;
+      else if (slT && (!tpT || slT < tpT)) slFirst++;
+      else if (now >= r.t0 + FOUR_H) {
+        neither++;
+        if (typeof r.cp.h4 === 'number') neitherH4.push(r.cp.h4);
+      }
+    }
+    const n = tpFirst + slFirst + neither;
+    return {
+      n,
+      tpPct: n ? (tpFirst / n) * 100 : null,
+      slPct: n ? (slFirst / n) * 100 : null,
+      neitherPct: n ? (neither / n) * 100 : null,
+      neitherAvgH4: neitherH4.length ? neitherH4.reduce((s, x) => s + x, 0) / neitherH4.length : null
+    };
+  }
+
+  function computeStats(profileName, cost, sideFilter) {
     let rows = Array.from(logMap.values());
     if (profileName) rows = rows.filter(r => r.profile === profileName);
+    if (sideFilter && sideFilter !== 'ALL') rows = rows.filter(r => r.side === sideFilter);
+
     const checkpoints = {};
     for (const [k, label] of CPS) {
       const v = rows.map(r => r.cp[k]).filter(x => typeof x === 'number').map(x => x - cost);
@@ -435,8 +500,7 @@ if (process.env.SCANNER_MODE === 'hollow') {
       } else {
         const wins = v.filter(x => x > 0).length;
         checkpoints[k] = {
-          label,
-          n: v.length,
+          label, n: v.length,
           winPct: (wins / v.length) * 100,
           avg: v.reduce((s, x) => s + x, 0) / v.length,
           median: median(v)
@@ -447,7 +511,40 @@ if (process.env.SCANNER_MODE === 'hollow') {
     const avgMfe = n ? rows.reduce((s, r) => s + r.mfe, 0) / n : 0;
     const avgMae = n ? rows.reduce((s, r) => s + r.mae, 0) / n : 0;
     const pctEverAboveCost = n ? (rows.filter(r => r.mfe > cost).length / n) * 100 : 0;
-    return { profile: profileName || 'ALL', cost, totalRows: n, checkpoints, avgMfe, avgMae, pctEverAboveCost };
+
+    const exitStrategies = TP_SL_PAIRS.map(([tp, sl, label]) => ({ label, ...evalPair(rows, tp, sl) }));
+
+    // Profile comparison (A, B, C)
+    const allRows = Array.from(logMap.values()).filter(r => !sideFilter || sideFilter === 'ALL' || r.side === sideFilter);
+    const profileComparison = PROFILES.map(p => {
+      const pr = allRows.filter(r => r.profile === p.name);
+      const med = k => {
+        const v = pr.map(r => r.cp[k]).filter(x => typeof x === 'number').map(x => x - cost);
+        return v.length ? median(v) : null;
+      };
+      const hit = evalPair(pr, 'p2', 'm1');
+      return { name: p.name, n: pr.length, med15m: med('m15'), med1h: med('h1'), med4h: med('h4'), hit2b1: hit.tpPct, hitN: hit.n };
+    });
+
+    // Daily summary (UTC date)
+    const byDay = {};
+    for (const r of rows) {
+      const d = new Date(r.t0).toISOString().slice(0, 10);
+      if (!byDay[d]) byDay[d] = [];
+      byDay[d].push(r);
+    }
+    const dailySummary = Object.keys(byDay).sort().reverse().map(date => {
+      const dr = byDay[date];
+      const h1 = dr.map(r => r.cp.h1).filter(x => typeof x === 'number').map(x => x - cost);
+      return {
+        date,
+        count: dr.length,
+        h1N: h1.length,
+        h1WinPct: h1.length ? (h1.filter(x => x > 0).length / h1.length) * 100 : null
+      };
+    });
+
+    return { profile: profileName || 'ALL', side: sideFilter || 'ALL', cost, totalRows: n, checkpoints, avgMfe, avgMae, pctEverAboveCost, exitStrategies, profileComparison, dailySummary };
   }
 
   // ---- HTTP Server ----
@@ -499,29 +596,38 @@ if (process.env.SCANNER_MODE === 'hollow') {
       res.end(JSON.stringify({
         profile: p,
         count: list.length,
-        data: list.map(x => ({
-          sym: x.sym,
-          state: x.state,
-          ignTime: x.ignTime,
-          chg: x.chg,
-          rv: x.rv,
-          price: x.last,
-          bid: x.bid,
-          ask: x.ask,
-          t24: x.t24,
-          chg24: x.chg24,
-          dayOpen: x.dayOpen
-        }))
+        data: list.map(x => {
+          const key = `${x.sym}|${x.d0}|${p.name}`;
+          const row = logMap.get(key);
+          return {
+            sym: x.sym,
+            profile: p.name,
+            state: x.state,
+            ignTime: x.ignTime,
+            firstTriggeredAt: row ? row.t0 : x.ignTime,
+            logged: Boolean(row),
+            chg: x.chg,
+            rv: x.rv,
+            price: x.last,
+            bid: x.bid,
+            ask: x.ask,
+            t24: x.t24,
+            chg24: x.chg24,
+            dayOpen: x.dayOpen
+          };
+        })
       }));
       return;
     }
 
     if (url.pathname === '/api/log') {
       const pName = url.searchParams.get('profile') || '';
+      const sideF = url.searchParams.get('side') || '';
       const from  = Number(url.searchParams.get('from') || 0);
       const limit = Math.min(Number(url.searchParams.get('limit') || 200), 1000);
       let rows = Array.from(logMap.values());
       if (pName) rows = rows.filter(r => r.profile === pName);
+      if (sideF && sideF !== 'ALL') rows = rows.filter(r => r.side === sideF);
       if (from)  rows = rows.filter(r => r.t0 >= from);
       rows.sort((a, b) => b.t0 - a.t0);
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -531,9 +637,10 @@ if (process.env.SCANNER_MODE === 'hollow') {
 
     if (url.pathname === '/api/stats') {
       const pName = url.searchParams.get('profile') || '';
+      const sideF = url.searchParams.get('side') || 'ALL';
       const cost  = Number(url.searchParams.get('cost') ?? 0.2);
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(computeStats(pName, cost)));
+      res.end(JSON.stringify(computeStats(pName, cost, sideF)));
       return;
     }
 
@@ -612,6 +719,11 @@ if (process.env.SCANNER_MODE === 'hollow') {
   <div class="tabs">
     <button class="tab active" id="t-live" onclick="setTab('live')">Live</button>
     <button class="tab" id="t-test" onclick="setTab('test')">Forward test</button>
+    <select id="side" onchange="refresh()" style="margin-left:auto;">
+      <option value="ALL">All sides</option>
+      <option value="LONG">Long only</option>
+      <option value="SHORT">Short only</option>
+    </select>
   </div>
 
   <div id="view-live" class="grid"></div>
@@ -647,21 +759,25 @@ if (process.env.SCANNER_MODE === 'hollow') {
           el.innerHTML = a.data.length ? a.data.map(x => \`
             <div class="card">
               <div class="top">
-                <span class="sym">\${x.sym.replace('USDT','')}</span>
-                <span class="tag \${x.state==='IGNITING'?'ig':'ed'}">\${x.state}</span>
+                <span class="sym">\${x.sym.replace('USDT','')} <span class="meta">(\${x.profile})</span></span>
+                <div style="display:flex;gap:4px;">
+                  \${x.logged ? '<span class="tag" style="background:#1f6feb;color:#fff;">LOGGED</span>' : ''}
+                  <span class="tag \${x.state==='IGNITING'?'ig':'ed'}">\${x.state}</span>
+                </div>
               </div>
               <div class="row">
                 <div>Since open<b class="\${x.chg>=0?'up':'dn'}">\${x.chg>=0?'+':''}\${x.chg.toFixed(2)}%</b></div>
                 <div>Volume<b>\${x.rv.toFixed(1)}x</b></div>
                 <div>Price<b>\${x.price}</b></div>
               </div>
-              <div class="meta">\${x.ignTime ? 'Ignited ' + new Date(x.ignTime).toLocaleTimeString() : 'Watching'} · 24h $\${(x.t24/1e6).toFixed(1)}M</div>
+              <div class="meta">\${x.firstTriggeredAt ? 'First triggered: ' + new Date(x.firstTriggeredAt).toLocaleTimeString() : 'Watching'} · 24h $\${(x.t24/1e6).toFixed(1)}M</div>
             </div>\`).join('') : '<div class="card">No active signals for Profile ' + prof + '.</div>';
         } else {
           const cost = Number(document.getElementById('cost').value || 0.2);
+          const side = document.getElementById('side').value;
           const [st, lg] = await Promise.all([
-            fetch('/api/stats?profile=' + encodeURIComponent(prof) + '&cost=' + cost).then(r => r.json()),
-            fetch('/api/log?profile=' + encodeURIComponent(prof) + '&limit=50').then(r => r.json())
+            fetch('/api/stats?profile=' + encodeURIComponent(prof) + '&side=' + side + '&cost=' + cost).then(r => r.json()),
+            fetch('/api/log?profile=' + encodeURIComponent(prof) + '&side=' + side + '&limit=50').then(r => r.json())
           ]);
           const cps = Object.values(st.checkpoints);
           document.getElementById('stats-box').innerHTML = \`
@@ -670,6 +786,21 @@ if (process.env.SCANNER_MODE === 'hollow') {
               <tr><th>Checkpoint</th><th>n</th><th>Win %</th><th>Avg (net)</th><th>Median (net)</th></tr>
               \${cps.map(c => \`<tr style="\${c.n<30?'opacity:0.5;':''}"><td>\${c.label}</td><td>\${c.n}</td><td>\${c.winPct!==null?c.winPct.toFixed(0)+'% (n='+c.n+')':'-'}</td><td class="\${cls(c.avg)}">\${fmt(c.avg)}</td><td class="\${cls(c.median)}">\${fmt(c.median)}</td></tr>\`).join('')}
               <tr style="\${st.totalRows<30?'opacity:0.5;':''}"><td colspan="5" class="meta">Rows: \${st.totalRows} · Avg MFE: \${st.avgMfe.toFixed(2)}% · Avg MAE: \${st.avgMae.toFixed(2)}% · Ever &gt; cost: \${st.pctEverAboveCost.toFixed(1)}% (n=\${st.totalRows})</td></tr>
+            </table>
+            <div class="meta" style="padding:8px 12px;border-top:1px solid #283042;border-bottom:1px solid #283042;">Exit-strategy stats (4h window; 5-second sampling can miss a spike inside the interval)</div>
+            <table>
+              <tr><th>TP / SL</th><th>n</th><th>TP first</th><th>SL first</th><th>Neither (4h avg)</th></tr>
+              \${(st.exitStrategies||[]).map(x => \`<tr style="\${x.n<30?'opacity:0.5;':''}"><td>\${x.label}</td><td>\${x.n}</td><td class="up">\${x.tpPct!==null?x.tpPct.toFixed(0)+'%':'-'}</td><td class="dn">\${x.slPct!==null?x.slPct.toFixed(0)+'%':'-'}</td><td>\${x.neitherPct!==null?x.neitherPct.toFixed(0)+'% ('+fmt(x.neitherAvgH4)+')':'-'}</td></tr>\`).join('')}
+            </table>
+            <div class="meta" style="padding:8px 12px;border-top:1px solid #283042;border-bottom:1px solid #283042;">Profile comparison (\${side}, net of \${cost}% cost)</div>
+            <table>
+              <tr><th>Profile</th><th>n</th><th>+15m med</th><th>+1h med</th><th>+4h med</th><th>+2% before -1%</th></tr>
+              \${(st.profileComparison||[]).map(p => \`<tr style="\${p.n<30?'opacity:0.5;':''}"><td>\${p.name}</td><td>\${p.n}</td><td class="\${cls(p.med15m)}">\${fmt(p.med15m)}</td><td class="\${cls(p.med1h)}">\${fmt(p.med1h)}</td><td class="\${cls(p.med4h)}">\${fmt(p.med4h)}</td><td>\${p.hit2b1!==null?p.hit2b1.toFixed(0)+'% (n='+p.hitN+')':'-'}</td></tr>\`).join('')}
+            </table>
+            <div class="meta" style="padding:8px 12px;border-top:1px solid #283042;border-bottom:1px solid #283042;">Daily summary (UTC)</div>
+            <table>
+              <tr><th>UTC Date</th><th>Signals</th><th>+1h Win % (net)</th></tr>
+              \${(st.dailySummary||[]).map(d => \`<tr><td>\${d.date}</td><td>\${d.count}</td><td>\${d.h1WinPct!==null?d.h1WinPct.toFixed(0)+'% (n='+d.h1N+')':'-'}</td></tr>\`).join('')}
             </table>\`;
           document.getElementById('log-box').innerHTML = \`
             <div class="meta" style="padding:8px 12px;border-bottom:1px solid #283042;">Log rows: gross returns (before cost)</div>
