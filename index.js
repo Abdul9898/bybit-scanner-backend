@@ -1,374 +1,717 @@
 // ============================================================
-//  Bybit Scanner Backend — 12h Hollow Flip (24/7)
+//  Bybit Ignition Detector + 24/7 Forward-Test Log
+//  Set SCANNER_MODE=hollow to run legacy 12h Hollow Flip
 // ============================================================
 
-const http = require('http');
+if (process.env.SCANNER_MODE === 'hollow') {
+  require('./hollow.js');
+} else {
+  const http = require('http');
 
-const TICKERS_API = 'https://api.bybit.com/v5/market/tickers?category=linear';
-const KLINE_API   = 'https://api.bybit.com/v5/market/kline';
-const POLL_MS     = 60000;    // scan every 60 seconds (respects rate limits)
-const MIN_TURNOVER = 1e6;     // ignore coins under $1M 24h volume
-const BATCH_SIZE  = 10;       // concurrent kline requests
-const BATCH_DELAY = 200;      // ms between batches
+  const TICKERS_API = 'https://api.bybit.com/v5/market/tickers?category=linear';
+  const KLINE_API   = 'https://api.bybit.com/v5/market/kline';
 
-const UPSTASH_URL   = process.env.UPSTASH_REDIS_REST_URL;
-const UPSTASH_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN;
-const PORT          = process.env.PORT || 3000;
-const SELF_URL      = process.env.RENDER_EXTERNAL_URL || '';
-const MAX_HISTORY   = 500;
+  const BAR      = 15 * 60e3;
+  const DAY      = 24 * 3600e3;
+  const BASEDAYS = 7;
+  const PRUNE_MS = 9 * DAY;
+  const CONC     = 15;
 
-const startTime = Date.now();
-let lastState   = {};   // sym -> { periodStart, color }
-let prevSignals = {};   // sym -> { flags, score, firstSeen, periodStart, open, close, pct }
-let scanCount   = 0;
-let lastScanTime = null;
-let isScanning  = false;
+  const UPSTASH_URL   = process.env.UPSTASH_REDIS_REST_URL;
+  const UPSTASH_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN;
+  const PORT          = process.env.PORT || 3000;
+  const SELF_URL      = process.env.RENDER_EXTERNAL_URL || '';
+  const REDIS_KEY     = 'ignition:rows';
+  const REDIS_LIMIT   = 10000;
 
-const sgn = n => (n >= 0 ? '+' : '') + n.toFixed(2);
-const iso = () => new Date().toISOString();
-const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const DEFAULT_PROFILES = [
+    { name: 'A', minChg: 3, minRv: 3, minT: 1e6, dir: 'both' },
+    { name: 'B', minChg: 5, minRv: 5, minT: 1e6, dir: 'both' },
+    { name: 'C', minChg: 2, minRv: 2, minT: 1e6, dir: 'both' }
+  ];
 
-function get12hPeriodStart(nowMs) {
-  const TWELVE_H = 12 * 3600 * 1000;
-  return Math.floor(nowMs / TWELVE_H) * TWELVE_H;
-}
-
-async function redisPost(path, body) {
-  if (!UPSTASH_URL || !UPSTASH_TOKEN) return;
-  try {
-    const res = await fetch(`${UPSTASH_URL}${path}`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${UPSTASH_TOKEN}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify(body)
-    });
-    return res.json();
-  } catch (e) {
-    console.error(`[Redis] ${e.message}`);
-  }
-}
-
-async function logEvents(events) {
-  if (!events.length) return;
-  const pipeline = [];
-  for (const ev of events) {
-    pipeline.push(['lpush', 'bybit:signals', JSON.stringify(ev)]);
-    pipeline.push(['ltrim', 'bybit:signals', '0', String(MAX_HISTORY - 1)]);
-  }
-  await redisPost('/pipeline', pipeline);
-}
-
-async function fetch1hCandles(sym) {
-  const url = `${KLINE_API}?category=linear&symbol=${sym}&interval=60&limit=24`;
-  const r = await fetch(url);
-  if (!r.ok) return null;
-  const j = await r.json();
-  if (j.retCode !== 0 || !j.result?.list?.length) return null;
-  // Bybit returns newest-first; sort oldest-first
-  return j.result.list.slice().sort((a, b) => Number(a[0]) - Number(b[0]));
-}
-
-async function tick() {
-  if (isScanning) return;
-  isScanning = true;
-  try {
-    const r = await fetch(TICKERS_API);
-    const j = await r.json();
-    const now = Date.now();
-    const periodStart = get12hPeriodStart(now);
-
-    const symbols = [];
-    for (const x of (j.result?.list || [])) {
-      if (x.symbol.endsWith('USDT') && +x.turnover24h >= MIN_TURNOVER) {
-        symbols.push(x.symbol);
-      }
-    }
-
-    const events = [];
-
-    // Clear any active signals whose 12h period has ended
-    for (const sym of Object.keys(prevSignals)) {
-      if (prevSignals[sym].periodStart !== periodStart) {
-        const dur = Math.round((now - prevSignals[sym].firstSeen) / 60000);
-        const ev = {
-          time: new Date(now).toISOString(),
-          type: 'cleared',
-          symbol: sym.replace('USDT', ''),
-          price: prevSignals[sym].close,
-          flags: [...prevSignals[sym].flags, '12h period ended'],
-          score: 0,
-          durationMin: dur
-        };
-        events.push(ev);
-        delete prevSignals[sym];
-        console.log(`[${iso()}] ✅ CLEARED (period ended): ${sym}`);
-      }
-    }
-
-    // Fetch 1h candles in rate-limited batches
-    for (let i = 0; i < symbols.length; i += BATCH_SIZE) {
-      const batch = symbols.slice(i, i + BATCH_SIZE);
-      const results = await Promise.all(batch.map(async sym => {
-        try {
-          return { sym, candles: await fetch1hCandles(sym) };
-        } catch {
-          return { sym, candles: null };
-        }
-      }));
-
-      for (const { sym, candles } of results) {
-        if (!candles) continue;
-        const periodCandles = candles.filter(c => Number(c[0]) >= periodStart);
-        if (!periodCandles.length) continue;
-
-        const open  = Number(periodCandles[0][1]);
-        const close = Number(periodCandles[periodCandles.length - 1][4]);
-        if (!open || !close) continue;
-
-        const color = close >= open ? 'GREEN' : 'RED';
-        const pct   = ((close - open) / open) * 100;
-        const prev  = lastState[sym];
-
-        // First reading after restart or first reading of a new 12h period: record only, don't fire
-        if (!prev || prev.periodStart !== periodStart) {
-          lastState[sym] = { periodStart, color };
-          continue;
-        }
-
-        // Colour changed during the same 12h period!
-        if (prev.color !== color) {
-          lastState[sym] = { periodStart, color };
-          const label = sym.replace('USDT', '');
-          const flag  = `12h Hollow → ${color}`;
-          const detail = `${sgn(pct)}% (O: ${open} → C: ${close})`;
-
-          // If already active, clear the old flip first
-          if (prevSignals[sym]) {
-            const dur = Math.round((now - prevSignals[sym].firstSeen) / 60000);
-            events.push({
-              time: new Date(now).toISOString(),
-              type: 'cleared',
-              symbol: label,
-              price: close,
-              flags: [prevSignals[sym].flags[0], detail],
-              score: 0,
-              durationMin: dur
-            });
-            console.log(`[${iso()}] ✅ CLEARED (flipped back): ${sym} | ${detail}`);
-          }
-
-          prevSignals[sym] = {
-            flags: [flag, detail],
-            score: 1,
-            firstSeen: now,
-            periodStart,
-            open,
-            close,
-            pct
-          };
-
-          events.push({
-            time: new Date(now).toISOString(),
-            type: 'appeared',
-            symbol: label,
-            price: close,
-            flags: [flag, detail],
-            score: 1
-          });
-          console.log(`[${iso()}] 🔔 SIGNAL: ${sym} | ${flag} | ${detail}`);
-        } else if (prevSignals[sym]) {
-          // Update latest close/% on active signal
-          prevSignals[sym].close = close;
-          prevSignals[sym].pct = pct;
-          prevSignals[sym].flags[1] = `${sgn(pct)}% (O: ${open} → C: ${close})`;
-        }
-      }
-
-      if (i + BATCH_SIZE < symbols.length) await sleep(BATCH_DELAY);
-    }
-
-    scanCount++;
-    lastScanTime = new Date(now).toISOString();
-
-    await logEvents(events);
-    if (UPSTASH_URL && UPSTASH_TOKEN) {
-      await redisPost('/pipeline', [
-        ['set', 'bybit:active_signals', JSON.stringify(prevSignals)],
-        ['expire', 'bybit:active_signals', '86400']
-      ]);
-    }
-
-    console.log(`[${iso()}] Scan #${scanCount} · ${symbols.length} coins · ${Object.keys(prevSignals).length} active flip(s)`);
-  } catch (e) {
-    console.error(`[${iso()}] ❌ Scan error: ${e.message}`);
-  } finally {
-    isScanning = false;
-  }
-}
-
-const server = http.createServer(async (req, res) => {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-  if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
-
-  const url = new URL(req.url, `http://localhost:${PORT}`);
-
-  if (url.pathname === '/health') {
-    const uptimeSec = Math.floor((Date.now() - startTime) / 1000);
-    const mem = process.memoryUsage();
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({
-      status: 'ok',
-      scanCount,
-      lastScanTime,
-      activeSignals: Object.keys(prevSignals).length,
-      activeSymbols: Object.keys(prevSignals).map(s => s.replace('USDT', '')),
-      activeDetails: prevSignals,
-      uptimeSec,
-      uptimeHours: (uptimeSec / 3600).toFixed(2),
-      memoryMb: (mem.rss / 1024 / 1024).toFixed(1),
-      freeHoursQuota: 750
-    }));
-    return;
+  let PROFILES = DEFAULT_PROFILES;
+  if (process.env.IGNITION_PROFILES) {
+    try { PROFILES = JSON.parse(process.env.IGNITION_PROFILES); } catch {}
   }
 
-  if (url.pathname === '/api/signals') {
-    const limit = Math.min(parseInt(url.searchParams.get('limit') || '100', 10), 500);
-    if (!UPSTASH_URL || !UPSTASH_TOKEN) {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ data: [] }));
-      return;
+  // ---- In-memory state ----
+  const startTime = Date.now();
+  let syms = [];
+  const tick = {};        // sym -> { last, bid, ask, t24, chg24 }
+  const data = {};        // sym -> Map(startMs -> [open, close, turnover])
+  const seen = new Set(); // `${sym}|${d0}|${profile}`
+  const logMap = new Map(); // key -> row object
+  const dirtyRows = new Set(); // keys queued for Redis write
+  const lastMfeWrite = {};     // key -> timestamp of last MFE/MAE-only write
+
+  let firstDone = false;
+  let lastTickTime = null;
+  let lastKlineTime = null;
+  let klineBusy = false;
+
+  // Redis command budget tracking
+  let redisCmdDay = Math.floor(Date.now() / DAY);
+  let redisCmdCount = 0;
+  let redisWarned70 = false;
+
+  const iso = () => new Date().toISOString();
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+  function trackRedisCmds(n) {
+    const today = Math.floor(Date.now() / DAY);
+    if (today !== redisCmdDay) {
+      redisCmdDay = today;
+      redisCmdCount = 0;
+      redisWarned70 = false;
     }
+    redisCmdCount += n;
+    if (!redisWarned70 && redisCmdCount >= REDIS_LIMIT * 0.7) {
+      redisWarned70 = true;
+      console.warn(`[${iso()}] ⚠️ WARNING: Daily Redis command count (${redisCmdCount}) passed 70% of ${REDIS_LIMIT}/day free limit!`);
+    }
+  }
+
+  async function redisPipeline(commands) {
+    if (!UPSTASH_URL || !UPSTASH_TOKEN || !commands.length) return null;
+    trackRedisCmds(commands.length);
     try {
-      const r = await fetch(`${UPSTASH_URL}/lrange/bybit:signals/0/${limit - 1}`, {
+      const res = await fetch(`${UPSTASH_URL}/pipeline`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${UPSTASH_TOKEN}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(commands)
+      });
+      return await res.json();
+    } catch (e) {
+      console.error(`[${iso()}] [Redis] ${e.message}`);
+      return null;
+    }
+  }
+
+  async function loadFromRedis() {
+    if (!UPSTASH_URL || !UPSTASH_TOKEN) return;
+    trackRedisCmds(1);
+    try {
+      const res = await fetch(`${UPSTASH_URL}/hgetall/${REDIS_KEY}`, {
         headers: { Authorization: `Bearer ${UPSTASH_TOKEN}` }
       });
-      const json = await r.json();
-      const data = (json.result || []).map(s => JSON.parse(s));
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ data, total: data.length }));
+      const json = await res.json();
+      const arr = json.result || [];
+      const now = Date.now();
+      let loaded = 0, missedUpdated = 0;
+      for (let i = 0; i < arr.length; i += 2) {
+        const key = arr[i];
+        try {
+          const row = JSON.parse(arr[i + 1]);
+          // Mark any checkpoints that fell in downtime as missed
+          if (!row.done) {
+            let changed = false;
+            for (const k in row.tg) {
+              if (row.cp[k] === null && now - row.tg[k] > 120000) {
+                row.cp[k] = 'x';
+                changed = true;
+              }
+            }
+            if (Object.values(row.cp).every(v => v !== null)) {
+              row.done = true;
+              changed = true;
+            }
+            if (changed) {
+              dirtyRows.add(key);
+              missedUpdated++;
+            }
+          }
+          logMap.set(key, row);
+          seen.add(key);
+          loaded++;
+        } catch {}
+      }
+      console.log(`[${iso()}] 📦 Loaded ${loaded} rows from Redis (${missedUpdated} updated with downtime 'missed')`);
+      await flushDirty();
     } catch (e) {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: e.message }));
+      console.error(`[${iso()}] [Redis load] ${e.message}`);
     }
-    return;
   }
 
-  if (url.pathname === '/') {
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    res.end(`<!DOCTYPE html>
+  async function flushDirty() {
+    if (!dirtyRows.size) return;
+    const cmds = [];
+    const flushed = [];
+    for (const key of dirtyRows) {
+      const row = logMap.get(key);
+      if (row) {
+        cmds.push(['hset', REDIS_KEY, key, JSON.stringify(row)]);
+        flushed.push(key);
+      }
+    }
+    flushed.forEach(k => dirtyRows.delete(k));
+    if (cmds.length) {
+      await redisPipeline(cmds);
+    }
+  }
+
+  // ---- Bybit Fetchers ----
+  async function fetchTickers() {
+    try {
+      const r = await fetch(TICKERS_API);
+      if (r.status === 429 || r.status === 403) {
+        console.warn(`[${iso()}] ⚠️ Tickers HTTP ${r.status}, backing off`);
+        return false;
+      }
+      const j = await r.json();
+      if (j.retCode !== 0 || !j.result?.list) return false;
+      const nextSyms = [];
+      for (const x of j.result.list) {
+        if (!x.symbol.endsWith('USDT') || x.symbol.includes('-')) continue;
+        const t24 = +x.turnover24h || 0;
+        if (t24 < 300000) continue;
+        const last = +x.lastPrice || 0;
+        const bid  = +x.bid1Price || last;
+        const ask  = +x.ask1Price || last;
+        tick[x.symbol] = { last, bid, ask, t24, chg24: (+x.price24hPcnt || 0) * 100 };
+        nextSyms.push(x.symbol);
+      }
+      syms = nextSyms;
+      lastTickTime = new Date().toISOString();
+      return true;
+    } catch (e) {
+      console.error(`[${iso()}] [Tickers] ${e.message}`);
+      return false;
+    }
+  }
+
+  async function fetchKline(sym, limit) {
+    const url = `${KLINE_API}?category=linear&symbol=${sym}&interval=15&limit=${limit}`;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const r = await fetch(url);
+        if (r.status === 429 || r.status === 403) {
+          await sleep(1500 * (attempt + 1));
+          continue;
+        }
+        const j = await r.json();
+        if (j.retCode !== 0 || !j.result?.list) return;
+        let m = data[sym];
+        if (!m) { m = new Map(); data[sym] = m; }
+        for (const c of j.result.list) {
+          m.set(Number(c[0]), [Number(c[1]), Number(c[4]), Number(c[6])]);
+        }
+        return;
+      } catch {
+        await sleep(300);
+      }
+    }
+  }
+
+  function pruneOldCandles() {
+    const cutoff = Date.now() - PRUNE_MS;
+    for (const sym of Object.keys(data)) {
+      const m = data[sym];
+      for (const ts of m.keys()) {
+        if (ts < cutoff) m.delete(ts);
+      }
+    }
+  }
+
+  async function refreshKlines(onlyHot) {
+    if (klineBusy || !syms.length) return;
+    klineBusy = true;
+    try {
+      const now = Date.now();
+      const d0 = Math.floor(now / DAY) * DAY;
+      const barsToday = Math.floor((now - d0) / BAR) + 1;
+      const limit = firstDone ? Math.min(800, barsToday + 3) : 800;
+
+      let list = syms;
+      if (onlyHot && firstDone) {
+        const minChgThreshold = Math.min(...PROFILES.map(p => p.minChg)) * 0.6;
+        list = syms.filter(sym => {
+          const m = data[sym];
+          const b0 = m && m.get(d0);
+          const t = tick[sym];
+          if (!b0 || !t || !b0[0]) return true;
+          const chg = Math.abs((t.last / b0[0] - 1) * 100);
+          return chg >= minChgThreshold;
+        });
+      }
+
+      for (let i = 0; i < list.length; i += CONC) {
+        const batch = list.slice(i, i + CONC);
+        await Promise.all(batch.map(s => fetchKline(s, limit)));
+        if (i + CONC < list.length) await sleep(60);
+      }
+
+      if (!onlyHot) pruneOldCandles();
+      lastKlineTime = new Date().toISOString();
+    } finally {
+      klineBusy = false;
+    }
+  }
+
+  // ---- Ported from bybit_ignition_screener.html ----
+  function analyze(sym, p) {
+    const m = data[sym]; if (!m) return null;
+    const now = Date.now(), d0 = Math.floor(now / DAY) * DAY, k = Math.floor((now - d0) / BAR) + 1;
+    if (!m.get(d0)) return null;
+    const today = [];
+    for (let j = 0; j < k; j++) { const b = m.get(d0 + j * BAR); if (!b) break; today.push(b); }
+    const n = today.length; if (n < 1) return null;
+    const dayOpen = today[0][0]; if (!dayOpen) return null;
+    const live = tick[sym] && tick[sym].last;
+    const tb = today.slice();
+    if (live && n === k) tb[n - 1] = [tb[n - 1][0], live, tb[n - 1][2]];
+    const cum = []; let s = 0; today.forEach(b => { s += b[2]; cum.push(s); });
+    const bases = [];
+    for (let dd = 1; dd <= BASEDAYS; dd++) {
+      const st = d0 - dd * DAY, arr = []; let c = 0, ok = true;
+      for (let j = 0; j < n; j++) { const b = m.get(st + j * BAR); if (!b) { ok = false; break; } c += b[2]; arr.push(c); }
+      if (ok) bases.push(arr);
+    }
+    if (bases.length < 3) return null;
+    const med = j => { const v = bases.map(a => a[j]).sort((x, y) => x - y), h = v.length >> 1; return v.length % 2 ? v[h] : (v[h - 1] + v[h]) / 2; };
+    const okDir = c => p.dir === 'up' ? c >= p.minChg : p.dir === 'down' ? c <= -p.minChg : Math.abs(c) >= p.minChg;
+    let ign = -1, ignChg = 0, ignRv = 0, chg = 0, rv = 0;
+    for (let j = 0; j < n; j++) {
+      chg = (tb[j][1] / dayOpen - 1) * 100;
+      const base = med(j); rv = base > 0 ? cum[j] / base : 0;
+      if (ign < 0 && okDir(chg) && rv >= p.minRv) { ign = j; ignChg = chg; ignRv = rv; }
+    }
+    const nowOk = okDir(chg) && rv >= p.minRv;
+    const watch = Math.abs(chg) >= p.minChg / 2 && rv >= p.minRv / 2;
+    const state = nowOk ? 'IGNITING' : ign >= 0 ? 'IGNITED' : watch ? 'WATCH' : '';
+    const t = tick[sym] || {};
+    return { sym, chg, rv, ign, ignTime: ign >= 0 ? d0 + ign * BAR : 0, ignChg, ignRv, state, score: Math.abs(chg) * rv, t24: t.t24 || 0, chg24: t.chg24 || 0, last: live || today[n - 1][1], bid: t.bid || live || today[n - 1][1], ask: t.ask || live || today[n - 1][1], dayOpen, d0 };
+  }
+
+  function computeProfile(p) {
+    return syms.map(s => analyze(s, p)).filter(Boolean).filter(x => x.t24 >= p.minT);
+  }
+
+  function detect(res, p, markOnly) {
+    const now = Date.now();
+    res.forEach(x => {
+      const key = `${x.sym}|${x.d0}|${p.name}`;
+      if (seen.has(key)) return;
+      if (markOnly) {
+        if (x.state === 'IGNITING' || x.ign >= 0) seen.add(key);
+        return;
+      }
+      if (x.state !== 'IGNITING') return;
+      seen.add(key);
+
+      const dir = x.chg >= 0 ? 1 : -1;
+      const t = tick[x.sym] || {};
+      const lastPrice = t.last || x.last;
+      const bid1Price = t.bid  || lastPrice;
+      const ask1Price = t.ask  || lastPrice;
+      // Realistic entry: LONG = ask, SHORT = bid
+      const entry = dir === 1 ? ask1Price : bid1Price;
+
+      const row = {
+        key,
+        sym: x.sym,
+        profile: p.name,
+        thresholds: { minChg: p.minChg, minRv: p.minRv, minT: p.minT, dir: p.dir },
+        t0: now,
+        side: dir === 1 ? 'LONG' : 'SHORT',
+        dir,
+        entry,
+        lastPrice,
+        bid1Price,
+        ask1Price,
+        chg0: x.chg,
+        rv0: x.rv,
+        t24: x.t24,
+        mfe: 0,
+        mfeAt: now,
+        mae: 0,
+        maeAt: now,
+        last: dir === 1 ? bid1Price : ask1Price,
+        tg: {
+          m1:     now + 60e3,
+          m5:     now + 5 * 60e3,
+          candle: Math.floor(now / BAR) * BAR + BAR,
+          m15:    now + 15 * 60e3,
+          h1:     now + 3600e3,
+          h4:     now + 4 * 3600e3,
+          day:    Math.floor(now / DAY) * DAY + DAY
+        },
+        cp: { m1: null, m5: null, candle: null, m15: null, h1: null, h4: null, day: null },
+        done: false
+      };
+      logMap.set(key, row);
+      dirtyRows.add(key);
+      console.log(`[${iso()}] 🔔 [${p.name}] IGNITING ${x.sym} ${row.side} @ ${entry} (chg ${x.chg.toFixed(2)}%, rv ${x.rv.toFixed(1)}x)`);
+    });
+  }
+
+  function updateLog() {
+    const now = Date.now();
+    for (const [key, e] of logMap.entries()) {
+      if (e.done) continue;
+      const t = tick[e.sym];
+      let cpChanged = false;
+      let mfeMaeChanged = false;
+
+      if (t) {
+        // Exit side: LONG tracks bid, SHORT tracks ask
+        const px = e.dir === 1 ? t.bid : t.ask;
+        const r = e.dir * (px / e.entry - 1) * 100;
+        e.last = px;
+        if (r > e.mfe) { e.mfe = r; e.mfeAt = now; mfeMaeChanged = true; }
+        if (r < e.mae) { e.mae = r; e.maeAt = now; mfeMaeChanged = true; }
+
+        for (const k in e.tg) {
+          if (e.cp[k] === null && now >= e.tg[k]) {
+            e.cp[k] = (now - e.tg[k] <= 120000) ? r : 'x';
+            cpChanged = true;
+          }
+        }
+      }
+
+      for (const k in e.tg) {
+        if (e.cp[k] === null && now - e.tg[k] > 120000) {
+          e.cp[k] = 'x';
+          cpChanged = true;
+        }
+      }
+
+      if (Object.values(e.cp).every(v => v !== null)) {
+        e.done = true;
+        cpChanged = true;
+      }
+
+      if (cpChanged) {
+        dirtyRows.add(key);
+        lastMfeWrite[key] = now;
+      } else if (mfeMaeChanged) {
+        if (!lastMfeWrite[key] || now - lastMfeWrite[key] >= 60000) {
+          dirtyRows.add(key);
+          lastMfeWrite[key] = now;
+        }
+      }
+    }
+  }
+
+  async function run5sLoop() {
+    const ok = await fetchTickers();
+    if (!ok || !firstDone) return;
+    for (const p of PROFILES) {
+      const res = computeProfile(p);
+      detect(res, p, false);
+    }
+    updateLog();
+    await flushDirty();
+  }
+
+  // ---- Stats helper ----
+  function median(a) {
+    if (!a.length) return 0;
+    const v = [...a].sort((x, y) => x - y), h = v.length >> 1;
+    return v.length % 2 ? v[h] : (v[h - 1] + v[h]) / 2;
+  }
+
+  const CPS = [
+    ['m1', '+1m'],
+    ['m5', '+5m'],
+    ['candle', 'Candle close'],
+    ['m15', '+15m'],
+    ['h1', '+1h'],
+    ['h4', '+4h'],
+    ['day', 'Day close']
+  ];
+
+  function computeStats(profileName, cost) {
+    let rows = Array.from(logMap.values());
+    if (profileName) rows = rows.filter(r => r.profile === profileName);
+    const checkpoints = {};
+    for (const [k, label] of CPS) {
+      const v = rows.map(r => r.cp[k]).filter(x => typeof x === 'number').map(x => x - cost);
+      if (!v.length) {
+        checkpoints[k] = { label, n: 0, winPct: null, avg: null, median: null };
+      } else {
+        const wins = v.filter(x => x > 0).length;
+        checkpoints[k] = {
+          label,
+          n: v.length,
+          winPct: (wins / v.length) * 100,
+          avg: v.reduce((s, x) => s + x, 0) / v.length,
+          median: median(v)
+        };
+      }
+    }
+    const n = rows.length;
+    const avgMfe = n ? rows.reduce((s, r) => s + r.mfe, 0) / n : 0;
+    const avgMae = n ? rows.reduce((s, r) => s + r.mae, 0) / n : 0;
+    const pctEverAboveCost = n ? (rows.filter(r => r.mfe > cost).length / n) * 100 : 0;
+    return { profile: profileName || 'ALL', cost, totalRows: n, checkpoints, avgMfe, avgMae, pctEverAboveCost };
+  }
+
+  // ---- HTTP Server ----
+  const server = http.createServer(async (req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
+
+    const url = new URL(req.url, `http://localhost:${PORT}`);
+
+    if (url.pathname === '/health') {
+      const uptimeSec = Math.floor((Date.now() - startTime) / 1000);
+      const mem = process.memoryUsage();
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        status: 'ok',
+        mode: 'ignition',
+        ready: firstDone,
+        coinsTracked: syms.length,
+        lastTickTime,
+        lastKlineTime,
+        totalLoggedRows: logMap.size,
+        openRows: Array.from(logMap.values()).filter(r => !r.done).length,
+        profiles: PROFILES,
+        redisCommandsToday: redisCmdCount,
+        redisDailyLimit: REDIS_LIMIT,
+        redisUsagePct: Number(((redisCmdCount / REDIS_LIMIT) * 100).toFixed(2)),
+        uptimeSec,
+        uptimeHours: (uptimeSec / 3600).toFixed(2),
+        memoryMb: (mem.rss / 1024 / 1024).toFixed(1),
+        freeHoursQuota: 750
+      }));
+      return;
+    }
+
+    if (url.pathname === '/api/active') {
+      const pName = url.searchParams.get('profile') || PROFILES[0].name;
+      const p = PROFILES.find(x => x.name === pName) || PROFILES[0];
+      const list = firstDone ? computeProfile(p).filter(x => x.state) : [];
+      const rank = { IGNITING: 0, IGNITED: 1, WATCH: 2 };
+      list.sort((a, b) => rank[a.state] - rank[b.state] || b.ignTime - a.ignTime || b.score - a.score);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        profile: p,
+        count: list.length,
+        data: list.map(x => ({
+          sym: x.sym,
+          state: x.state,
+          ignTime: x.ignTime,
+          chg: x.chg,
+          rv: x.rv,
+          price: x.last,
+          bid: x.bid,
+          ask: x.ask,
+          t24: x.t24,
+          chg24: x.chg24,
+          dayOpen: x.dayOpen
+        }))
+      }));
+      return;
+    }
+
+    if (url.pathname === '/api/log') {
+      const pName = url.searchParams.get('profile') || '';
+      const from  = Number(url.searchParams.get('from') || 0);
+      const limit = Math.min(Number(url.searchParams.get('limit') || 200), 1000);
+      let rows = Array.from(logMap.values());
+      if (pName) rows = rows.filter(r => r.profile === pName);
+      if (from)  rows = rows.filter(r => r.t0 >= from);
+      rows.sort((a, b) => b.t0 - a.t0);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ total: rows.length, data: rows.slice(0, limit) }));
+      return;
+    }
+
+    if (url.pathname === '/api/stats') {
+      const pName = url.searchParams.get('profile') || '';
+      const cost  = Number(url.searchParams.get('cost') ?? 0.2);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(computeStats(pName, cost)));
+      return;
+    }
+
+    if (url.pathname === '/api/log.csv') {
+      const rows = Array.from(logMap.values()).sort((a, b) => b.t0 - a.t0);
+      const header = 'time_utc,profile,symbol,side,entry,lastPrice,bid1Price,ask1Price,chg0,rv0,t24,mfe,mae,m1,m5,candle,m15,h1,h4,day,done';
+      const lines = rows.map(r => [
+        new Date(r.t0).toISOString(), r.profile, r.sym, r.side, r.entry, r.lastPrice, r.bid1Price, r.ask1Price,
+        r.chg0.toFixed(4), r.rv0.toFixed(4), r.t24, r.mfe.toFixed(4), r.mae.toFixed(4),
+        r.cp.m1 ?? '', r.cp.m5 ?? '', r.cp.candle ?? '', r.cp.m15 ?? '', r.cp.h1 ?? '', r.cp.h4 ?? '', r.cp.day ?? '', r.done
+      ].join(','));
+      res.writeHead(200, {
+        'Content-Type': 'text/csv; charset=utf-8',
+        'Content-Disposition': 'attachment; filename="ignition_log.csv"'
+      });
+      res.end([header, ...lines].join('\n'));
+      return;
+    }
+
+    if (url.pathname === '/') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Bybit 12h Hollow Flip</title>
+  <title>Bybit Ignition Detector 24/7</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
-    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0b0e14; color: #e6edf3; padding: 16px; line-height: 1.5; }
-    .header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; background: #151b26; border: 1px solid #283042; border-radius: 12px; padding: 16px 20px; margin-bottom: 16px; }
-    h1 { font-size: 1.3rem; color: #58a6ff; }
-    .btn { background: #238636; color: #fff; border: none; padding: 8px 16px; border-radius: 6px; cursor: pointer; font-weight: 600; font-size: 0.85rem; }
-    .meta { font-size: 0.8rem; color: #8b949e; }
-    .usage-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-bottom: 20px; }
-    .usage-card { background: #151b26; border: 1px solid #283042; border-radius: 10px; padding: 14px 16px; }
-    .card-label { font-size: 0.75rem; color: #8b949e; text-transform: uppercase; font-weight: 600; margin-bottom: 4px; }
-    .card-val { font-size: 1.25rem; font-weight: 700; color: #f0f6fc; }
-    .section-title { font-size: 1.05rem; margin: 20px 0 10px; color: #f0f6fc; display: flex; justify-content: space-between; }
-    .table-container { background: #151b26; border: 1px solid #283042; border-radius: 10px; overflow-x: auto; }
-    table { width: 100%; border-collapse: collapse; text-align: left; font-size: 0.9rem; }
-    th { background: #1c2433; padding: 12px 16px; color: #8b949e; font-weight: 600; border-bottom: 1px solid #283042; }
-    td { padding: 12px 16px; border-bottom: 1px solid #1c2433; }
-    tr:last-child td { border-bottom: none; }
-    .coin { font-weight: 700; color: #58a6ff; }
-    .tag { display: inline-block; background: #202836; border: 1px solid #2f3b50; color: #c9d1d9; padding: 2px 8px; border-radius: 4px; font-size: 0.75rem; margin: 2px 4px 2px 0; }
-    .appeared { color: #3fb950; font-weight: 700; }
-    .cleared { color: #8b949e; font-weight: 700; }
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0b0e14; color: #e6edf3; padding: 16px; line-height: 1.45; }
+    .header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; background: #151b26; border: 1px solid #283042; border-radius: 12px; padding: 14px 18px; margin-bottom: 14px; }
+    h1 { font-size: 1.2rem; color: #58a6ff; }
+    .meta { font-size: 0.78rem; color: #8b949e; }
+    .tabs { display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; align-items: center; }
+    .tab { background: #151b26; color: #8b949e; border: 1px solid #283042; padding: 7px 14px; border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 0.85rem; }
+    .tab.active { background: #1f6feb; color: #fff; border-color: #1f6feb; }
+    select, input { background: #151b26; color: #e6edf3; border: 1px solid #283042; padding: 6px 10px; border-radius: 6px; font-size: 0.85rem; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; }
+    .card { background: #151b26; border: 1px solid #283042; border-radius: 10px; padding: 12px 14px; }
+    .top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }
+    .sym { font-weight: 700; font-size: 1rem; color: #f0f6fc; }
+    .tag { font-size: 0.72rem; padding: 2px 8px; border-radius: 12px; font-weight: 700; }
+    .ig { background: #238636; color: #fff; }
+    .ed { background: #30363d; color: #c9d1d9; }
+    .up { color: #3fb950; }
+    .dn { color: #f85149; }
+    .row { display: flex; justify-content: space-between; font-size: 0.85rem; margin: 6px 0; }
+    .row b { display: block; font-size: 0.95rem; }
+    .table-wrap { background: #151b26; border: 1px solid #283042; border-radius: 10px; overflow-x: auto; margin-bottom: 16px; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.82rem; text-align: left; }
+    th { background: #1c2433; padding: 10px 12px; color: #8b949e; border-bottom: 1px solid #283042; }
+    td { padding: 9px 12px; border-bottom: 1px solid #1c2433; }
   </style>
 </head>
 <body>
   <div class="header">
     <div>
-      <h1>⚡ Bybit 12h Hollow Flip</h1>
-      <div class="meta" id="status-info">Loading...</div>
+      <h1>⚡ Bybit Ignition Detector 24/7</h1>
+      <div class="meta" id="st">Loading...</div>
     </div>
-    <button class="btn" onclick="fetchData()">Refresh</button>
+    <div style="display:flex;gap:8px;align-items:center;">
+      <select id="prof" onchange="refresh()">
+        ${PROFILES.map(p => `<option value="${p.name}">Profile ${p.name} (${p.minChg}% / ${p.minRv}x)</option>`).join('')}
+      </select>
+      <a href="/api/log.csv" style="color:#58a6ff;font-size:0.82rem;text-decoration:none;">CSV</a>
+    </div>
   </div>
 
-  <div class="usage-grid">
-    <div class="usage-card"><div class="card-label">Server Uptime</div><div class="card-val" id="uptime-val">0h 0m</div></div>
-    <div class="usage-card"><div class="card-label">Free Hours (Render)</div><div class="card-val" id="hours-val">0 / 750 hrs</div></div>
-    <div class="usage-card"><div class="card-label">Memory Usage</div><div class="card-val" id="mem-val">0 MB</div></div>
-    <div class="usage-card"><div class="card-label">Total Scans</div><div class="card-val" id="scans-val">0</div></div>
+  <div class="tabs">
+    <button class="tab active" id="t-live" onclick="setTab('live')">Live</button>
+    <button class="tab" id="t-test" onclick="setTab('test')">Forward test</button>
   </div>
 
-  <div class="section-title">
-    <span>📌 Active Signals (<span id="active-count">0</span>)</span>
-    <span class="meta" id="countdown">Auto-refresh: 15s</span>
-  </div>
-  <div class="table-container">
-    <table>
-      <thead><tr><th>Coin</th><th>Signal</th><th>Details</th></tr></thead>
-      <tbody id="active-body"><tr><td colspan="3" class="meta">Scanning...</td></tr></tbody>
-    </table>
-  </div>
-
-  <div class="section-title"><span>🔔 Signal History Log</span></div>
-  <div class="table-container">
-    <table>
-      <thead><tr><th>Time</th><th>Type</th><th>Coin</th><th>Price</th><th>Details</th></tr></thead>
-      <tbody id="events-body"><tr><td colspan="5" class="meta">Loading...</td></tr></tbody>
-    </table>
+  <div id="view-live" class="grid"></div>
+  <div id="view-test" style="display:none;">
+    <div class="table-wrap" id="stats-box"></div>
+    <div class="table-wrap" id="log-box"></div>
   </div>
 
   <script>
-    let timer = 15;
-    async function fetchData() {
+    let tab = 'live';
+    function setTab(t) {
+      tab = t;
+      document.getElementById('t-live').classList.toggle('active', t === 'live');
+      document.getElementById('t-test').classList.toggle('active', t === 'test');
+      document.getElementById('view-live').style.display = t === 'live' ? 'grid' : 'none';
+      document.getElementById('view-test').style.display = t === 'test' ? 'block' : 'none';
+      refresh();
+    }
+    const fmt = (v) => v === null || v === undefined ? '-' : v === 'x' ? 'missed' : (v >= 0 ? '+' : '') + Number(v).toFixed(2) + '%';
+    const cls = (v) => typeof v === 'number' ? (v >= 0 ? 'up' : 'dn') : 'meta';
+
+    async function refresh() {
+      const prof = document.getElementById('prof').value;
       try {
-        const [hRes, sRes] = await Promise.all([fetch('/health'), fetch('/api/signals?limit=25')]);
-        const health = await hRes.json();
-        const signals = await sRes.json();
+        const h = await (await fetch('/health')).json();
+        document.getElementById('st').textContent =
+          (h.ready ? 'Ready' : 'Booting klines...') + ' · ' + h.coinsTracked + ' coins · ' + h.openRows + ' open / ' + h.totalLoggedRows + ' logged · Redis: ' + h.redisCommandsToday + '/' + h.redisDailyLimit + ' (' + h.memoryMb + ' MB)';
 
-        const sec = health.uptimeSec || 0;
-        document.getElementById('uptime-val').textContent = Math.floor(sec/3600) + 'h ' + Math.floor((sec%3600)/60) + 'm';
-        document.getElementById('hours-val').textContent = (health.uptimeHours || 0) + ' / 750 hrs';
-        document.getElementById('mem-val').textContent = (health.memoryMb || 0) + ' MB';
-        document.getElementById('scans-val').textContent = (health.scanCount || 0).toLocaleString();
-        document.getElementById('status-info').textContent = health.lastScanTime ? 'Last Scan: ' + new Date(health.lastScanTime).toLocaleTimeString() : 'Starting first scan...';
-
-        const details = health.activeDetails || {};
-        const entries = Object.entries(details);
-        document.getElementById('active-count').textContent = entries.length;
-        const ab = document.getElementById('active-body');
-        ab.innerHTML = entries.length
-          ? entries.map(([sym, info]) => '<tr><td class="coin">' + sym + '</td><td><span class="tag">' + (info.flags[0] || '') + '</span></td><td class="meta">' + (info.flags[1] || '') + '</td></tr>').join('')
-          : '<tr><td colspan="3" class="meta">No 12h Hollow Flips detected yet in this period.</td></tr>';
-
-        const eb = document.getElementById('events-body');
-        eb.innerHTML = (signals.data && signals.data.length)
-          ? signals.data.map(ev => '<tr><td class="meta">' + new Date(ev.time).toLocaleTimeString() + '</td><td><span class="' + (ev.type === 'appeared' ? 'appeared' : 'cleared') + '">' + ev.type.toUpperCase() + '</span></td><td class="coin">' + ev.symbol + '</td><td>$' + ev.price + '</td><td>' + (ev.flags || []).map(f => '<span class="tag">' + f + '</span>').join('') + '</td></tr>').join('')
-          : '<tr><td colspan="5" class="meta">No recent events.</td></tr>';
-        timer = 15;
+        if (tab === 'live') {
+          const a = await (await fetch('/api/active?profile=' + encodeURIComponent(prof))).json();
+          const el = document.getElementById('view-live');
+          el.innerHTML = a.data.length ? a.data.map(x => \`
+            <div class="card">
+              <div class="top">
+                <span class="sym">\${x.sym.replace('USDT','')}</span>
+                <span class="tag \${x.state==='IGNITING'?'ig':'ed'}">\${x.state}</span>
+              </div>
+              <div class="row">
+                <div>Since open<b class="\${x.chg>=0?'up':'dn'}">\${x.chg>=0?'+':''}\${x.chg.toFixed(2)}%</b></div>
+                <div>Volume<b>\${x.rv.toFixed(1)}x</b></div>
+                <div>Price<b>\${x.price}</b></div>
+              </div>
+              <div class="meta">\${x.ignTime ? 'Ignited ' + new Date(x.ignTime).toLocaleTimeString() : 'Watching'} · 24h $\${(x.t24/1e6).toFixed(1)}M</div>
+            </div>\`).join('') : '<div class="card">No active signals for Profile ' + prof + '.</div>';
+        } else {
+          const [st, lg] = await Promise.all([
+            fetch('/api/stats?profile=' + encodeURIComponent(prof) + '&cost=0.2').then(r => r.json()),
+            fetch('/api/log?profile=' + encodeURIComponent(prof) + '&limit=50').then(r => r.json())
+          ]);
+          const cps = Object.values(st.checkpoints);
+          document.getElementById('stats-box').innerHTML = \`
+            <table>
+              <tr><th>Checkpoint</th><th>n</th><th>Win %</th><th>Avg</th><th>Median</th></tr>
+              \${cps.map(c => \`<tr><td>\${c.label}</td><td>\${c.n}</td><td>\${c.winPct!==null?c.winPct.toFixed(0)+'%':'-'}</td><td class="\${cls(c.avg)}">\${fmt(c.avg)}</td><td class="\${cls(c.median)}">\${fmt(c.median)}</td></tr>\`).join('')}
+              <tr><td colspan="5" class="meta">Rows: \${st.totalRows} · Avg MFE: \${st.avgMfe.toFixed(2)}% · Avg MAE: \${st.avgMae.toFixed(2)}% · Ever > cost: \${st.pctEverAboveCost.toFixed(1)}%</td></tr>
+            </table>\`;
+          document.getElementById('log-box').innerHTML = \`
+            <table>
+              <tr><th>Time</th><th>Sym</th><th>Side</th><th>Entry</th><th>Live</th><th>MFE</th><th>MAE</th><th>+1m</th><th>+5m</th><th>Candle</th><th>+15m</th><th>+1h</th><th>+4h</th><th>Day</th></tr>
+              \${lg.data.map(r => {
+                const liveR = r.dir * (r.last / r.entry - 1) * 100;
+                return \`<tr>
+                  <td class="meta">\${new Date(r.t0).toLocaleTimeString()}</td>
+                  <td class="sym">\${r.sym.replace('USDT','')}</td>
+                  <td class="\${r.dir===1?'up':'dn'}">\${r.side}</td>
+                  <td>\${r.entry}</td>
+                  <td class="\${cls(liveR)}">\${fmt(liveR)}</td>
+                  <td class="up">\${fmt(r.mfe)}</td>
+                  <td class="dn">\${fmt(r.mae)}</td>
+                  <td class="\${cls(r.cp.m1)}">\${fmt(r.cp.m1)}</td>
+                  <td class="\${cls(r.cp.m5)}">\${fmt(r.cp.m5)}</td>
+                  <td class="\${cls(r.cp.candle)}">\${fmt(r.cp.candle)}</td>
+                  <td class="\${cls(r.cp.m15)}">\${fmt(r.cp.m15)}</td>
+                  <td class="\${cls(r.cp.h1)}">\${fmt(r.cp.h1)}</td>
+                  <td class="\${cls(r.cp.h4)}">\${fmt(r.cp.h4)}</td>
+                  <td class="\${cls(r.cp.day)}">\${fmt(r.cp.day)}</td>
+                </tr>\`;
+              }).join('')}
+            </table>\`;
+        }
       } catch (e) { console.error(e); }
     }
-    setInterval(() => { timer--; if (timer <= 0) fetchData(); else document.getElementById('countdown').textContent = 'Auto-refresh: ' + timer + 's'; }, 1000);
-    fetchData();
+    setInterval(refresh, 2000);
+    refresh();
   </script>
 </body>
 </html>`);
-    return;
-  }
+      return;
+    }
 
-  res.writeHead(404); res.end();
-});
+    res.writeHead(404); res.end();
+  });
 
-server.listen(PORT, () => {
-  console.log(`[${iso()}] 🚀 Bybit 12h Hollow Flip Scanner started on port ${PORT}`);
-  tick();
-  setInterval(tick, POLL_MS);
-  if (SELF_URL) {
-    setInterval(async () => { try { await fetch(`${SELF_URL}/health`); } catch {} }, 10 * 60 * 1000);
-  }
-});
+  server.listen(PORT, async () => {
+    console.log(`[${iso()}] 🚀 Bybit Ignition Detector started on port ${PORT}`);
+    await loadFromRedis();
+    await fetchTickers();
+    await refreshKlines(false);
+    firstDone = true;
+
+    // Mark already-ignited coins on boot as seen (never backfill)
+    for (const p of PROFILES) {
+      detect(computeProfile(p), p, true);
+    }
+    console.log(`[${iso()}] ✅ Boot complete. ${syms.length} coins, ${seen.size} seen keys.`);
+
+    setInterval(run5sLoop, 5000);
+    setInterval(() => refreshKlines(true), 20000);
+    setInterval(() => refreshKlines(false), 5 * 60000);
+
+    if (SELF_URL) {
+      setInterval(async () => { try { await fetch(`${SELF_URL}/health`); } catch {} }, 10 * 60000);
+    }
+  });
+}
