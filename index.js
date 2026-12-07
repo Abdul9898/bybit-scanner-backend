@@ -59,6 +59,12 @@ if (process.env.SCANNER_MODE === 'hollow') {
   let redisWarned70 = false;
 
   const iso = () => new Date().toISOString();
+  const STOCK_SYMS = new Set(['TSLA','MSTU','MU','TQQQ','AMDSTOCK','NVDL','NVD','NVDA','AAPL','MSFT','AMZN','GOOGL','META','COIN','MSTR','ORCL','PLTR','SPY','QQQ','HOOD','IREN','BABA','PANW','AAOI','SNDK','SPCX','EWY','CONL','CRCL','INTC','AMD']);
+  function getAssetType(sym) {
+    const base = sym.replace('USDT', '');
+    if (STOCK_SYMS.has(base) || base.endsWith('STOCK')) return 'STOCK';
+    return 'CRYPTO';
+  }
   const sleep = ms => new Promise(r => setTimeout(r, ms));
 
   async function sendTelegramAlert(row) {
@@ -467,7 +473,8 @@ if (process.env.SCANNER_MODE === 'hollow') {
     let tpFirst = 0, slFirst = 0, neither = 0;
     const neitherH4 = [];
     for (const r of rows) {
-      const t = r.touches || {};
+      if (!r.touches) continue;
+      const t = r.touches;
       const tpT = t[tpKey] && t[tpKey] <= r.t0 + FOUR_H ? t[tpKey] : null;
       const slT = t[slKey] && t[slKey] <= r.t0 + FOUR_H ? t[slKey] : null;
       if (tpT && (!slT || tpT <= slT)) tpFirst++;
@@ -487,10 +494,11 @@ if (process.env.SCANNER_MODE === 'hollow') {
     };
   }
 
-  function computeStats(profileName, cost, sideFilter) {
+  function computeStats(profileName, cost, sideFilter, assetFilter) {
     let rows = Array.from(logMap.values());
     if (profileName) rows = rows.filter(r => r.profile === profileName);
     if (sideFilter && sideFilter !== 'ALL') rows = rows.filter(r => r.side === sideFilter);
+    if (assetFilter && assetFilter !== 'ALL') rows = rows.filter(r => getAssetType(r.sym) === assetFilter);
 
     const checkpoints = {};
     for (const [k, label] of CPS) {
@@ -515,7 +523,7 @@ if (process.env.SCANNER_MODE === 'hollow') {
     const exitStrategies = TP_SL_PAIRS.map(([tp, sl, label]) => ({ label, ...evalPair(rows, tp, sl) }));
 
     // Profile comparison (A, B, C)
-    const allRows = Array.from(logMap.values()).filter(r => !sideFilter || sideFilter === 'ALL' || r.side === sideFilter);
+    const allRows = Array.from(logMap.values()).filter(r => (!sideFilter || sideFilter === 'ALL' || r.side === sideFilter) && (!assetFilter || assetFilter === 'ALL' || getAssetType(r.sym) === assetFilter));
     const profileComparison = PROFILES.map(p => {
       const pr = allRows.filter(r => r.profile === p.name);
       const med = k => {
@@ -544,7 +552,39 @@ if (process.env.SCANNER_MODE === 'hollow') {
       };
     });
 
-    return { profile: profileName || 'ALL', side: sideFilter || 'ALL', cost, totalRows: n, checkpoints, avgMfe, avgMae, pctEverAboveCost, exitStrategies, profileComparison, dailySummary };
+    function groupStats(groups) {
+      return groups.map(([label, gr]) => {
+        const med = k => {
+          const v = gr.map(r => r.cp[k]).filter(x => typeof x === 'number').map(x => x - cost);
+          return v.length ? median(v) : null;
+        };
+        const h1 = gr.map(r => r.cp.h1).filter(x => typeof x === 'number').map(x => x - cost);
+        return {
+          label,
+          n: gr.length,
+          h1WinPct: h1.length ? (h1.filter(x => x > 0).length / h1.length) * 100 : null,
+          med15m: med('m15'),
+          med1h: med('h1'),
+          med4h: med('h4')
+        };
+      });
+    }
+
+    const moveBuckets = groupStats([
+      ['< 3%', rows.filter(r => Math.abs(r.chg0) < 3)],
+      ['3 - 5%', rows.filter(r => Math.abs(r.chg0) >= 3 && Math.abs(r.chg0) < 5)],
+      ['5 - 10%', rows.filter(r => Math.abs(r.chg0) >= 5 && Math.abs(r.chg0) < 10)],
+      ['> 10%', rows.filter(r => Math.abs(r.chg0) >= 10)]
+    ]);
+
+    const rvBuckets = groupStats([
+      ['2 - 3x', rows.filter(r => r.rv0 >= 2 && r.rv0 < 3)],
+      ['3 - 5x', rows.filter(r => r.rv0 >= 3 && r.rv0 < 5)],
+      ['5 - 10x', rows.filter(r => r.rv0 >= 5 && r.rv0 < 10)],
+      ['> 10x', rows.filter(r => r.rv0 >= 10)]
+    ]);
+
+    return { profile: profileName || 'ALL', side: sideFilter || 'ALL', asset: assetFilter || 'ALL', cost, totalRows: n, checkpoints, avgMfe, avgMae, pctEverAboveCost, exitStrategies, profileComparison, dailySummary, moveBuckets, rvBuckets };
   }
 
   // ---- HTTP Server ----
@@ -589,7 +629,9 @@ if (process.env.SCANNER_MODE === 'hollow') {
     if (url.pathname === '/api/active') {
       const pName = url.searchParams.get('profile') || PROFILES[0].name;
       const p = PROFILES.find(x => x.name === pName) || PROFILES[0];
-      const list = firstDone ? computeProfile(p).filter(x => x.state) : [];
+      const assetF = url.searchParams.get('asset') || 'ALL';
+      let list = firstDone ? computeProfile(p).filter(x => x.state) : [];
+      if (assetF !== 'ALL') list = list.filter(x => getAssetType(x.sym) === assetF);
       const rank = { IGNITING: 0, IGNITED: 1, WATCH: 2 };
       list.sort((a, b) => rank[a.state] - rank[b.state] || b.ignTime - a.ignTime || b.score - a.score);
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -601,6 +643,7 @@ if (process.env.SCANNER_MODE === 'hollow') {
           const row = logMap.get(key);
           return {
             sym: x.sym,
+            assetType: getAssetType(x.sym),
             profile: p.name,
             state: x.state,
             ignTime: x.ignTime,
@@ -627,7 +670,9 @@ if (process.env.SCANNER_MODE === 'hollow') {
       const limit = Math.min(Number(url.searchParams.get('limit') || 200), 1000);
       let rows = Array.from(logMap.values());
       if (pName) rows = rows.filter(r => r.profile === pName);
+      const assetF = url.searchParams.get('asset') || 'ALL';
       if (sideF && sideF !== 'ALL') rows = rows.filter(r => r.side === sideF);
+      if (assetF !== 'ALL') rows = rows.filter(r => getAssetType(r.sym) === assetF);
       if (from)  rows = rows.filter(r => r.t0 >= from);
       rows.sort((a, b) => b.t0 - a.t0);
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -637,10 +682,11 @@ if (process.env.SCANNER_MODE === 'hollow') {
 
     if (url.pathname === '/api/stats') {
       const pName = url.searchParams.get('profile') || '';
-      const sideF = url.searchParams.get('side') || 'ALL';
-      const cost  = Number(url.searchParams.get('cost') ?? 0.2);
+      const sideF  = url.searchParams.get('side') || 'ALL';
+      const assetF = url.searchParams.get('asset') || 'ALL';
+      const cost   = Number(url.searchParams.get('cost') ?? 0.2);
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(computeStats(pName, cost, sideF)));
+      res.end(JSON.stringify(computeStats(pName, cost, sideF, assetF)));
       return;
     }
 
@@ -719,7 +765,12 @@ if (process.env.SCANNER_MODE === 'hollow') {
   <div class="tabs">
     <button class="tab active" id="t-live" onclick="setTab('live')">Live</button>
     <button class="tab" id="t-test" onclick="setTab('test')">Forward test</button>
-    <select id="side" onchange="refresh()" style="margin-left:auto;">
+    <select id="asset" onchange="refresh()" style="margin-left:auto;">
+      <option value="ALL">All assets</option>
+      <option value="CRYPTO">Crypto only</option>
+      <option value="STOCK">Stock/ETF only</option>
+    </select>
+    <select id="side" onchange="refresh()">
       <option value="ALL">All sides</option>
       <option value="LONG">Long only</option>
       <option value="SHORT">Short only</option>
@@ -753,14 +804,16 @@ if (process.env.SCANNER_MODE === 'hollow') {
         document.getElementById('st').textContent =
           (h.ready ? 'Ready' : 'Booting klines...') + ' · ' + h.coinsTracked + ' coins · ' + pc + ' · Redis: ' + h.redisCommandsToday + '/' + h.redisDailyLimit + ' · Server RAM: ' + h.memoryMb + ' MB / 512 MB';
 
+        const asset = document.getElementById('asset').value;
         if (tab === 'live') {
-          const a = await (await fetch('/api/active?profile=' + encodeURIComponent(prof))).json();
+          const a = await (await fetch('/api/active?profile=' + encodeURIComponent(prof) + '&asset=' + asset)).json();
           const el = document.getElementById('view-live');
           el.innerHTML = a.data.length ? a.data.map(x => \`
             <div class="card">
               <div class="top">
                 <span class="sym">\${x.sym.replace('USDT','')} <span class="meta">(\${x.profile})</span></span>
                 <div style="display:flex;gap:4px;">
+                  \${x.assetType==='STOCK' ? '<span class="tag" style="background:#6e40c9;color:#fff;">STOCK</span>' : ''}
                   \${x.logged ? '<span class="tag" style="background:#1f6feb;color:#fff;">LOGGED</span>' : ''}
                   <span class="tag \${x.state==='IGNITING'?'ig':'ed'}">\${x.state}</span>
                 </div>
@@ -776,8 +829,8 @@ if (process.env.SCANNER_MODE === 'hollow') {
           const cost = Number(document.getElementById('cost').value || 0.2);
           const side = document.getElementById('side').value;
           const [st, lg] = await Promise.all([
-            fetch('/api/stats?profile=' + encodeURIComponent(prof) + '&side=' + side + '&cost=' + cost).then(r => r.json()),
-            fetch('/api/log?profile=' + encodeURIComponent(prof) + '&side=' + side + '&limit=50').then(r => r.json())
+            fetch('/api/stats?profile=' + encodeURIComponent(prof) + '&side=' + side + '&asset=' + asset + '&cost=' + cost).then(r => r.json()),
+            fetch('/api/log?profile=' + encodeURIComponent(prof) + '&side=' + side + '&asset=' + asset + '&limit=50').then(r => r.json())
           ]);
           const cps = Object.values(st.checkpoints);
           document.getElementById('stats-box').innerHTML = \`
@@ -796,6 +849,16 @@ if (process.env.SCANNER_MODE === 'hollow') {
             <table>
               <tr><th>Profile</th><th>n</th><th>+15m med</th><th>+1h med</th><th>+4h med</th><th>+2% before -1%</th></tr>
               \${(st.profileComparison||[]).map(p => \`<tr style="\${p.n<30?'opacity:0.5;':''}"><td>\${p.name}</td><td>\${p.n}</td><td class="\${cls(p.med15m)}">\${fmt(p.med15m)}</td><td class="\${cls(p.med1h)}">\${fmt(p.med1h)}</td><td class="\${cls(p.med4h)}">\${fmt(p.med4h)}</td><td>\${p.hit2b1!==null?p.hit2b1.toFixed(0)+'% (n='+p.hitN+')':'-'}</td></tr>\`).join('')}
+            </table>
+            <div class="meta" style="padding:8px 12px;border-top:1px solid #283042;border-bottom:1px solid #283042;">By move at trigger (net of \${cost}% cost)</div>
+            <table>
+              <tr><th>Move</th><th>n</th><th>+1h Win %</th><th>+15m med</th><th>+1h med</th><th>+4h med</th></tr>
+              \${(st.moveBuckets||[]).map(b => \`<tr style="\${b.n<30?'opacity:0.5;':''}"><td>\${b.label}</td><td>\${b.n}</td><td>\${b.h1WinPct!==null?b.h1WinPct.toFixed(0)+'%':'-'}</td><td class="\${cls(b.med15m)}">\${fmt(b.med15m)}</td><td class="\${cls(b.med1h)}">\${fmt(b.med1h)}</td><td class="\${cls(b.med4h)}">\${fmt(b.med4h)}</td></tr>\`).join('')}
+            </table>
+            <div class="meta" style="padding:8px 12px;border-top:1px solid #283042;border-bottom:1px solid #283042;">By volume multiple at trigger (net of \${cost}% cost)</div>
+            <table>
+              <tr><th>Volume</th><th>n</th><th>+1h Win %</th><th>+15m med</th><th>+1h med</th><th>+4h med</th></tr>
+              \${(st.rvBuckets||[]).map(b => \`<tr style="\${b.n<30?'opacity:0.5;':''}"><td>\${b.label}</td><td>\${b.n}</td><td>\${b.h1WinPct!==null?b.h1WinPct.toFixed(0)+'%':'-'}</td><td class="\${cls(b.med15m)}">\${fmt(b.med15m)}</td><td class="\${cls(b.med1h)}">\${fmt(b.med1h)}</td><td class="\${cls(b.med4h)}">\${fmt(b.med4h)}</td></tr>\`).join('')}
             </table>
             <div class="meta" style="padding:8px 12px;border-top:1px solid #283042;border-bottom:1px solid #283042;">Daily summary (UTC)</div>
             <table>
