@@ -472,6 +472,11 @@ if (process.env.SCANNER_MODE === 'hollow') {
         lastKlineTime,
         totalLoggedRows: logMap.size,
         openRows: Array.from(logMap.values()).filter(r => !r.done).length,
+        profileCounts: PROFILES.reduce((acc, p) => {
+          const rows = Array.from(logMap.values()).filter(r => r.profile === p.name);
+          acc[p.name] = { open: rows.filter(r => !r.done).length, total: rows.length };
+          return acc;
+        }, {}),
         profiles: PROFILES,
         redisCommandsToday: redisCmdCount,
         redisDailyLimit: REDIS_LIMIT,
@@ -534,12 +539,18 @@ if (process.env.SCANNER_MODE === 'hollow') {
 
     if (url.pathname === '/api/log.csv') {
       const rows = Array.from(logMap.values()).sort((a, b) => b.t0 - a.t0);
-      const header = 'time_utc,profile,symbol,side,entry,lastPrice,bid1Price,ask1Price,chg0,rv0,t24,mfe,mae,m1,m5,candle,m15,h1,h4,day,done';
-      const lines = rows.map(r => [
-        new Date(r.t0).toISOString(), r.profile, r.sym, r.side, r.entry, r.lastPrice, r.bid1Price, r.ask1Price,
-        r.chg0.toFixed(4), r.rv0.toFixed(4), r.t24, r.mfe.toFixed(4), r.mae.toFixed(4),
-        r.cp.m1 ?? '', r.cp.m5 ?? '', r.cp.candle ?? '', r.cp.m15 ?? '', r.cp.h1 ?? '', r.cp.h4 ?? '', r.cp.day ?? '', r.done
-      ].join(','));
+      const header = 'time_utc,profile,thresholds_used,symbol,side,entry,lastPrice,bid1Price,ask1Price,chg0,rv0,t24,mfe,mfeAt_utc,mae,maeAt_utc,m1,m5,candle,m15,h1,h4,day,status';
+      const lines = rows.map(r => {
+        const th = r.thresholds ? `${r.thresholds.minChg}%/${r.thresholds.minRv}x/${(r.thresholds.minT/1e6).toFixed(1)}M/${r.thresholds.dir}` : '';
+        return [
+          new Date(r.t0).toISOString(), r.profile, th, r.sym, r.side, r.entry, r.lastPrice, r.bid1Price, r.ask1Price,
+          r.chg0.toFixed(4), r.rv0.toFixed(4), r.t24,
+          r.mfe.toFixed(4), r.mfeAt ? new Date(r.mfeAt).toISOString() : '',
+          r.mae.toFixed(4), r.maeAt ? new Date(r.maeAt).toISOString() : '',
+          r.cp.m1 ?? '', r.cp.m5 ?? '', r.cp.candle ?? '', r.cp.m15 ?? '', r.cp.h1 ?? '', r.cp.h4 ?? '', r.cp.day ?? '',
+          r.done ? 'done' : 'open'
+        ].join(',');
+      });
       res.writeHead(200, {
         'Content-Type': 'text/csv; charset=utf-8',
         'Content-Disposition': 'attachment; filename="ignition_log.csv"'
@@ -589,10 +600,11 @@ if (process.env.SCANNER_MODE === 'hollow') {
       <h1>⚡ Bybit Ignition Detector 24/7</h1>
       <div class="meta" id="st">Loading...</div>
     </div>
-    <div style="display:flex;gap:8px;align-items:center;">
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
       <select id="prof" onchange="refresh()">
         ${PROFILES.map(p => `<option value="${p.name}">Profile ${p.name} (${p.minChg}% / ${p.minRv}x)</option>`).join('')}
       </select>
+      <label class="meta">Cost % <input id="cost" type="number" step="0.05" value="0.2" style="width:64px;" onchange="refresh()"></label>
       <a href="/api/log.csv" style="color:#58a6ff;font-size:0.82rem;text-decoration:none;">CSV</a>
     </div>
   </div>
@@ -625,8 +637,9 @@ if (process.env.SCANNER_MODE === 'hollow') {
       const prof = document.getElementById('prof').value;
       try {
         const h = await (await fetch('/health')).json();
+        const pc = h.profileCounts ? Object.entries(h.profileCounts).map(([k, v]) => k + ': ' + v.total + ' (' + v.open + ' open)').join(' · ') : '';
         document.getElementById('st').textContent =
-          (h.ready ? 'Ready' : 'Booting klines...') + ' · ' + h.coinsTracked + ' coins · ' + h.openRows + ' open / ' + h.totalLoggedRows + ' logged · Redis: ' + h.redisCommandsToday + '/' + h.redisDailyLimit + ' (' + h.memoryMb + ' MB)';
+          (h.ready ? 'Ready' : 'Booting klines...') + ' · ' + h.coinsTracked + ' coins · ' + pc + ' · Redis: ' + h.redisCommandsToday + '/' + h.redisDailyLimit + ' · Server RAM: ' + h.memoryMb + ' MB / 512 MB';
 
         if (tab === 'live') {
           const a = await (await fetch('/api/active?profile=' + encodeURIComponent(prof))).json();
@@ -645,18 +658,21 @@ if (process.env.SCANNER_MODE === 'hollow') {
               <div class="meta">\${x.ignTime ? 'Ignited ' + new Date(x.ignTime).toLocaleTimeString() : 'Watching'} · 24h $\${(x.t24/1e6).toFixed(1)}M</div>
             </div>\`).join('') : '<div class="card">No active signals for Profile ' + prof + '.</div>';
         } else {
+          const cost = Number(document.getElementById('cost').value || 0.2);
           const [st, lg] = await Promise.all([
-            fetch('/api/stats?profile=' + encodeURIComponent(prof) + '&cost=0.2').then(r => r.json()),
+            fetch('/api/stats?profile=' + encodeURIComponent(prof) + '&cost=' + cost).then(r => r.json()),
             fetch('/api/log?profile=' + encodeURIComponent(prof) + '&limit=50').then(r => r.json())
           ]);
           const cps = Object.values(st.checkpoints);
           document.getElementById('stats-box').innerHTML = \`
+            <div class="meta" style="padding:8px 12px;border-bottom:1px solid #283042;">Stats: net of \${cost}% cost (greyed out when n &lt; 30)</div>
             <table>
-              <tr><th>Checkpoint</th><th>n</th><th>Win %</th><th>Avg</th><th>Median</th></tr>
-              \${cps.map(c => \`<tr><td>\${c.label}</td><td>\${c.n}</td><td>\${c.winPct!==null?c.winPct.toFixed(0)+'%':'-'}</td><td class="\${cls(c.avg)}">\${fmt(c.avg)}</td><td class="\${cls(c.median)}">\${fmt(c.median)}</td></tr>\`).join('')}
-              <tr><td colspan="5" class="meta">Rows: \${st.totalRows} · Avg MFE: \${st.avgMfe.toFixed(2)}% · Avg MAE: \${st.avgMae.toFixed(2)}% · Ever > cost: \${st.pctEverAboveCost.toFixed(1)}%</td></tr>
+              <tr><th>Checkpoint</th><th>n</th><th>Win %</th><th>Avg (net)</th><th>Median (net)</th></tr>
+              \${cps.map(c => \`<tr style="\${c.n<30?'opacity:0.5;':''}"><td>\${c.label}</td><td>\${c.n}</td><td>\${c.winPct!==null?c.winPct.toFixed(0)+'% (n='+c.n+')':'-'}</td><td class="\${cls(c.avg)}">\${fmt(c.avg)}</td><td class="\${cls(c.median)}">\${fmt(c.median)}</td></tr>\`).join('')}
+              <tr style="\${st.totalRows<30?'opacity:0.5;':''}"><td colspan="5" class="meta">Rows: \${st.totalRows} · Avg MFE: \${st.avgMfe.toFixed(2)}% · Avg MAE: \${st.avgMae.toFixed(2)}% · Ever &gt; cost: \${st.pctEverAboveCost.toFixed(1)}% (n=\${st.totalRows})</td></tr>
             </table>\`;
           document.getElementById('log-box').innerHTML = \`
+            <div class="meta" style="padding:8px 12px;border-bottom:1px solid #283042;">Log rows: gross returns (before cost)</div>
             <table>
               <tr><th>Time</th><th>Sym</th><th>Side</th><th>Entry</th><th>Live</th><th>MFE</th><th>MAE</th><th>+1m</th><th>+5m</th><th>Candle</th><th>+15m</th><th>+1h</th><th>+4h</th><th>Day</th></tr>
               \${lg.data.map(r => {
