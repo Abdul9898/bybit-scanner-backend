@@ -51,6 +51,7 @@ if (process.env.SCANNER_MODE === 'hollow') {
   let firstDone = false;
   let lastTickTime = null;
   let lastKlineTime = null;
+  let lastKlineMs = Date.now();
   let klineBusy = false;
 
   // Redis command budget tracking
@@ -268,7 +269,8 @@ if (process.env.SCANNER_MODE === 'hollow') {
       }
 
       if (!onlyHot) pruneOldCandles();
-      lastKlineTime = new Date().toISOString();
+      lastKlineMs = Date.now();
+      lastKlineTime = new Date(lastKlineMs).toISOString();
     } finally {
       klineBusy = false;
     }
@@ -353,16 +355,19 @@ if (process.env.SCANNER_MODE === 'hollow') {
         mae: 0,
         maeAt: now,
         last: dir === 1 ? bid1Price : ask1Price,
+        candleDelaySec: x.ignTime ? Math.max(0, (now - x.ignTime) / 1000) : null,
+        refreshDelaySec: Math.max(0, (now - lastKlineMs) / 1000),
         tg: {
           m1:     now + 60e3,
           m5:     now + 5 * 60e3,
           candle: Math.floor(now / BAR) * BAR + BAR,
           m15:    now + 15 * 60e3,
+          m30:    now + 30 * 60e3,
           h1:     now + 3600e3,
           h4:     now + 4 * 3600e3,
           day:    Math.floor(now / DAY) * DAY + DAY
         },
-        cp: { m1: null, m5: null, candle: null, m15: null, h1: null, h4: null, day: null },
+        cp: { m1: null, m5: null, candle: null, m15: null, m30: null, h1: null, h4: null, day: null },
         touches: { p1: null, p2: null, p3: null, p5: null, m1: null, m2: null, m3: null },
         done: false
       };
@@ -467,34 +472,87 @@ if (process.env.SCANNER_MODE === 'hollow') {
     ['p5','m3','+5% / -3%']
   ];
 
-  function evalPair(rows, tpKey, slKey) {
+  const WIN_MAP = {
+    '1m':  { ms: 60e3,     cp: 'm1' },
+    '5m':  { ms: 5 * 60e3, cp: 'm5' },
+    '15m': { ms: 15 * 60e3, cp: 'm15' },
+    '30m': { ms: 30 * 60e3, cp: 'm30' },
+    '1h':  { ms: 3600e3,   cp: 'h1' }
+  };
+
+  function evalPair(rows, tpKey, slKey, winKey, cost) {
+    const w = WIN_MAP[winKey] || WIN_MAP['15m'];
+    const tpLvl = Number(tpKey.slice(1));
+    const slLvl = -Number(slKey.slice(1));
     const now = Date.now();
-    const FOUR_H = 4 * 3600e3;
-    let tpFirst = 0, slFirst = 0, neither = 0;
-    const neitherH4 = [];
+    let tpFirst = 0, slFirst = 0, neither = 0, wins = 0;
+    const netRets = [];
+    const tradeDetails = [];
+
     for (const r of rows) {
       if (!r.touches) continue;
       const t = r.touches;
-      const tpT = t[tpKey] && t[tpKey] <= r.t0 + FOUR_H ? t[tpKey] : null;
-      const slT = t[slKey] && t[slKey] <= r.t0 + FOUR_H ? t[slKey] : null;
-      if (tpT && (!slT || tpT <= slT)) tpFirst++;
-      else if (slT && (!tpT || slT < tpT)) slFirst++;
-      else if (now >= r.t0 + FOUR_H) {
-        neither++;
-        if (typeof r.cp.h4 === 'number') neitherH4.push(r.cp.h4);
+      const tpT = t[tpKey] && t[tpKey] <= r.t0 + w.ms ? t[tpKey] : null;
+      const slT = t[slKey] && t[slKey] <= r.t0 + w.ms ? t[slKey] : null;
+      let gross = null, exitT = null, outcome = null;
+
+      if (tpT && (!slT || tpT <= slT)) {
+        tpFirst++; outcome = 'tp'; gross = tpLvl; exitT = tpT;
+      } else if (slT && (!tpT || slT < tpT)) {
+        slFirst++; outcome = 'sl'; gross = slLvl; exitT = slT;
+      } else if (now >= r.t0 + w.ms && typeof r.cp[w.cp] === 'number') {
+        neither++; outcome = 'neither'; gross = r.cp[w.cp]; exitT = r.t0 + w.ms;
+      }
+
+      if (gross !== null) {
+        const net = gross - cost;
+        netRets.push(net);
+        if (net > 0) wins++;
+        // Worst adverse move before exit
+        let maeBefore = 0;
+        if (r.maeAt && r.maeAt <= exitT) maeBefore = r.mae;
+        else {
+          for (const [mk, mv] of [['m1',-1],['m2',-2],['m3',-3]]) {
+            if (t[mk] && t[mk] <= exitT && mv < maeBefore) maeBefore = mv;
+          }
+        }
+        tradeDetails.push({ gross, net, maeBefore });
       }
     }
-    const n = tpFirst + slFirst + neither;
+
+    const n = netRets.length;
     return {
       n,
+      winPct: n ? (wins / n) * 100 : null,
+      avgNet: n ? netRets.reduce((s, x) => s + x, 0) / n : null,
       tpPct: n ? (tpFirst / n) * 100 : null,
       slPct: n ? (slFirst / n) * 100 : null,
       neitherPct: n ? (neither / n) * 100 : null,
-      neitherAvgH4: neitherH4.length ? neitherH4.reduce((s, x) => s + x, 0) / neitherH4.length : null
+      tradeDetails
     };
   }
 
-  function computeStats(profileName, cost, sideFilter, assetFilter) {
+  function simLeverage(tradeDetails, cost) {
+    const LEVS = [3, 5, 10, 20];
+    const MAINT_ALLOWANCE = 0.5; // approximate 0.5% maintenance margin allowance
+    return LEVS.map(lev => {
+      const liqDist = -(100 / lev - MAINT_ALLOWANCE);
+      const n = tradeDetails.length;
+      if (!n) return { lev, n: 0, liqDist, liqPct: null, avgNet: null };
+      let liqCount = 0, sumNet = 0;
+      for (const td of tradeDetails) {
+        if (td.maeBefore <= liqDist) {
+          liqCount++;
+          sumNet += -100;
+        } else {
+          sumNet += lev * (td.gross - cost);
+        }
+      }
+      return { lev, n, liqDist, liqPct: (liqCount / n) * 100, avgNet: sumNet / n };
+    });
+  }
+
+  function computeStats(profileName, cost, sideFilter, assetFilter, exitWin) {
     let rows = Array.from(logMap.values());
     if (profileName) rows = rows.filter(r => r.profile === profileName);
     if (sideFilter && sideFilter !== 'ALL') rows = rows.filter(r => r.side === sideFilter);
@@ -520,7 +578,25 @@ if (process.env.SCANNER_MODE === 'hollow') {
     const avgMae = n ? rows.reduce((s, r) => s + r.mae, 0) / n : 0;
     const pctEverAboveCost = n ? (rows.filter(r => r.mfe > cost).length / n) * 100 : 0;
 
-    const exitStrategies = TP_SL_PAIRS.map(([tp, sl, label]) => ({ label, ...evalPair(rows, tp, sl) }));
+    const winKey = WIN_MAP[exitWin] ? exitWin : '15m';
+    const exitStrategies = TP_SL_PAIRS.map(([tp, sl, label]) => {
+      const ev = evalPair(rows, tp, sl, winKey, cost);
+      return { label, n: ev.n, winPct: ev.winPct, avgNet: ev.avgNet, tpPct: ev.tpPct, slPct: ev.slPct, neitherPct: ev.neitherPct, _td: ev.tradeDetails };
+    }).sort((a, b) => (b.avgNet ?? -999) - (a.avgNet ?? -999));
+
+    const bestPair = exitStrategies.find(x => x.n > 0) || exitStrategies[0];
+    const leverageSim = simLeverage(bestPair ? bestPair._td : [], cost);
+    exitStrategies.forEach(x => delete x._td);
+
+    // Detection latency stats
+    const cDelays = rows.map(r => r.candleDelaySec).filter(x => typeof x === 'number');
+    const rDelays = rows.map(r => r.refreshDelaySec).filter(x => typeof x === 'number');
+    const latency = {
+      candleAvgSec: cDelays.length ? cDelays.reduce((s, x) => s + x, 0) / cDelays.length : null,
+      candleMaxSec: cDelays.length ? Math.max(...cDelays) : null,
+      refreshAvgSec: rDelays.length ? rDelays.reduce((s, x) => s + x, 0) / rDelays.length : null,
+      refreshMaxSec: rDelays.length ? Math.max(...rDelays) : null
+    };
 
     // Profile comparison (A, B, C)
     const allRows = Array.from(logMap.values()).filter(r => (!sideFilter || sideFilter === 'ALL' || r.side === sideFilter) && (!assetFilter || assetFilter === 'ALL' || getAssetType(r.sym) === assetFilter));
@@ -530,7 +606,7 @@ if (process.env.SCANNER_MODE === 'hollow') {
         const v = pr.map(r => r.cp[k]).filter(x => typeof x === 'number').map(x => x - cost);
         return v.length ? median(v) : null;
       };
-      const hit = evalPair(pr, 'p2', 'm1');
+      const hit = evalPair(pr, 'p2', 'm1', winKey, cost);
       return { name: p.name, n: pr.length, med15m: med('m15'), med1h: med('h1'), med4h: med('h4'), hit2b1: hit.tpPct, hitN: hit.n };
     });
 
@@ -584,7 +660,7 @@ if (process.env.SCANNER_MODE === 'hollow') {
       ['> 10x', rows.filter(r => r.rv0 >= 10)]
     ]);
 
-    return { profile: profileName || 'ALL', side: sideFilter || 'ALL', asset: assetFilter || 'ALL', cost, totalRows: n, checkpoints, avgMfe, avgMae, pctEverAboveCost, exitStrategies, profileComparison, dailySummary, moveBuckets, rvBuckets };
+    return { profile: profileName || 'ALL', side: sideFilter || 'ALL', asset: assetFilter || 'ALL', exitWin: winKey, cost, totalRows: n, checkpoints, avgMfe, avgMae, pctEverAboveCost, exitStrategies, bestPairLabel: bestPair ? bestPair.label : '', leverageSim, latency, profileComparison, dailySummary, moveBuckets, rvBuckets };
   }
 
   // ---- HTTP Server ----
@@ -686,7 +762,8 @@ if (process.env.SCANNER_MODE === 'hollow') {
       const assetF = url.searchParams.get('asset') || 'ALL';
       const cost   = Number(url.searchParams.get('cost') ?? 0.2);
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(computeStats(pName, cost, sideF, assetF)));
+      const exitWin = url.searchParams.get('win') || '15m';
+      res.end(JSON.stringify(computeStats(pName, cost, sideF, assetF, exitWin)));
       return;
     }
 
@@ -770,6 +847,13 @@ if (process.env.SCANNER_MODE === 'hollow') {
       <option value="CRYPTO">Crypto only</option>
       <option value="STOCK">Stock/ETF only</option>
     </select>
+    <select id="win" onchange="refresh()">
+      <option value="1m">1m window</option>
+      <option value="5m">5m window</option>
+      <option value="15m" selected>15m window</option>
+      <option value="30m">30m window</option>
+      <option value="1h">1h window</option>
+    </select>
     <select id="side" onchange="refresh()">
       <option value="ALL">All sides</option>
       <option value="LONG">Long only</option>
@@ -828,8 +912,9 @@ if (process.env.SCANNER_MODE === 'hollow') {
         } else {
           const cost = Number(document.getElementById('cost').value || 0.2);
           const side = document.getElementById('side').value;
+          const win = document.getElementById('win').value;
           const [st, lg] = await Promise.all([
-            fetch('/api/stats?profile=' + encodeURIComponent(prof) + '&side=' + side + '&asset=' + asset + '&cost=' + cost).then(r => r.json()),
+            fetch('/api/stats?profile=' + encodeURIComponent(prof) + '&side=' + side + '&asset=' + asset + '&win=' + win + '&cost=' + cost).then(r => r.json()),
             fetch('/api/log?profile=' + encodeURIComponent(prof) + '&side=' + side + '&asset=' + asset + '&limit=50').then(r => r.json())
           ]);
           const cps = Object.values(st.checkpoints);
@@ -840,11 +925,17 @@ if (process.env.SCANNER_MODE === 'hollow') {
               \${cps.map(c => \`<tr style="\${c.n<30?'opacity:0.5;':''}"><td>\${c.label}</td><td>\${c.n}</td><td>\${c.winPct!==null?c.winPct.toFixed(0)+'% (n='+c.n+')':'-'}</td><td class="\${cls(c.avg)}">\${fmt(c.avg)}</td><td class="\${cls(c.median)}">\${fmt(c.median)}</td></tr>\`).join('')}
               <tr style="\${st.totalRows<30?'opacity:0.5;':''}"><td colspan="5" class="meta">Rows: \${st.totalRows} · Avg MFE: \${st.avgMfe.toFixed(2)}% · Avg MAE: \${st.avgMae.toFixed(2)}% · Ever &gt; cost: \${st.pctEverAboveCost.toFixed(1)}% (n=\${st.totalRows})</td></tr>
             </table>
-            <div class="meta" style="padding:8px 12px;border-top:1px solid #283042;border-bottom:1px solid #283042;">Exit-strategy stats (4h window; 5-second sampling can miss a spike inside the interval)</div>
+            <div class="meta" style="padding:8px 12px;border-top:1px solid #283042;border-bottom:1px solid #283042;">Exit-strategy ranked by net expectancy (\${st.exitWin} window, net of \${cost}% cost; 5s sampling can miss intra-interval spikes)</div>
             <table>
-              <tr><th>TP / SL</th><th>n</th><th>TP first</th><th>SL first</th><th>Neither (4h avg)</th></tr>
-              \${(st.exitStrategies||[]).map(x => \`<tr style="\${x.n<30?'opacity:0.5;':''}"><td>\${x.label}</td><td>\${x.n}</td><td class="up">\${x.tpPct!==null?x.tpPct.toFixed(0)+'%':'-'}</td><td class="dn">\${x.slPct!==null?x.slPct.toFixed(0)+'%':'-'}</td><td>\${x.neitherPct!==null?x.neitherPct.toFixed(0)+'% ('+fmt(x.neitherAvgH4)+')':'-'}</td></tr>\`).join('')}
+              <tr><th>TP / SL</th><th>n</th><th>Win %</th><th>Avg (net)</th><th>TP / SL / Neither</th></tr>
+              \${(st.exitStrategies||[]).map(x => \`<tr style="\${x.n<30?'opacity:0.5;':''}"><td>\${x.label}</td><td>\${x.n}</td><td>\${x.winPct!==null?x.winPct.toFixed(0)+'%':'-'}</td><td class="\${cls(x.avgNet)}">\${fmt(x.avgNet)}</td><td class="meta">\${x.tpPct!==null?x.tpPct.toFixed(0)+'% / '+x.slPct.toFixed(0)+'% / '+x.neitherPct.toFixed(0)+'%':'-'}</td></tr>\`).join('')}
             </table>
+            <div class="meta" style="padding:8px 12px;border-top:1px solid #283042;border-bottom:1px solid #283042;">Leverage simulator for top pair (\${st.bestPairLabel || '-'}, approximate liq = 100/lev - 0.5% maint)</div>
+            <table>
+              <tr><th>Leverage</th><th>n</th><th>Approx Liq</th><th>Liquidated %</th><th>Avg Net Return</th></tr>
+              \${(st.leverageSim||[]).map(l => \`<tr style="\${l.n<30?'opacity:0.5;':''}"><td>\${l.lev}x</td><td>\${l.n}</td><td class="meta">\${l.liqDist.toFixed(1)}%</td><td class="dn">\${l.liqPct!==null?l.liqPct.toFixed(1)+'%':'-'}</td><td class="\${cls(l.avgNet)}">\${fmt(l.avgNet)}</td></tr>\`).join('')}
+            </table>
+            <div class="meta" style="padding:8px 12px;border-top:1px solid #283042;border-bottom:1px solid #283042;">Detection latency: Candle-to-log avg \${st.latency&&st.latency.candleAvgSec!==null?st.latency.candleAvgSec.toFixed(1)+'s (worst '+st.latency.candleMaxSec.toFixed(1)+'s)':'-'} · Refresh-to-log avg \${st.latency&&st.latency.refreshAvgSec!==null?st.latency.refreshAvgSec.toFixed(1)+'s (worst '+st.latency.refreshMaxSec.toFixed(1)+'s)':'-'}</div>
             <div class="meta" style="padding:8px 12px;border-top:1px solid #283042;border-bottom:1px solid #283042;">Profile comparison (\${side}, net of \${cost}% cost)</div>
             <table>
               <tr><th>Profile</th><th>n</th><th>+15m med</th><th>+1h med</th><th>+4h med</th><th>+2% before -1%</th></tr>
