@@ -572,7 +572,7 @@ const server = http.createServer((req, res) => {
 });
 
 // Export pure functions for unit tests when required without running server
-if (require.main === module) {
+if (require.main === module || (require.main && require.main.filename.endsWith('index.js'))) {
   server.listen(PORT, async () => {
     console.log(`[${iso()}] 🕯️ Bybit Candle Signal 24/7 started on port ${PORT}`);
     await loadState();
