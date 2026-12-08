@@ -3,10 +3,10 @@
 //  Set SCANNER_MODE=ignition to run Ignition Detector
 // ============================================================
 
-if (process.env.SCANNER_MODE === 'candle') {
-  require('./candle.js');
-} else if (process.env.SCANNER_MODE === 'ignition') {
+if (process.env.SCANNER_MODE === 'ignition') {
   require('./ignition.js');
+} else if (process.env.SCANNER_MODE !== 'hollow') {
+  require('./candle.js');
 } else {
   const http = require('http');
 
